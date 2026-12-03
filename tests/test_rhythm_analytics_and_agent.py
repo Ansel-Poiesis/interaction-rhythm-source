@@ -154,11 +154,14 @@ class DataFoundationRegressionTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_midnight_crossing_tz_and_lockapp_exclusion(self):
-        _seed_rich_day(self.db, "2026-08-10")
+        import db as db_mod
 
-        metrics = self.db.day_metrics("2026-08-10")
-        apps = {a["app"]: a for a in self.db.app_chart("2026-08-10")}
-        week = self.db.week_summary("2026-08-10", 1)
+        _seed_rich_day(self.db, "2026-08-10")
+        tz8_now = datetime(2026, 8, 10, 18, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        with mock.patch.object(db_mod, "local_now", return_value=tz8_now):
+            metrics = self.db.day_metrics("2026-08-10")
+            apps = {a["app"]: a for a in self.db.app_chart("2026-08-10")}
+            week = self.db.week_summary("2026-08-10", 1)
 
         # LockApp.exe 必须被排除，但原始行保留在库中未删除
         self.assertNotIn("LockApp.exe", apps)
