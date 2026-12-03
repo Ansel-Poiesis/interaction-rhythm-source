@@ -1,25 +1,30 @@
 # Data and privacy
 
-扣舷-数字节律 is a local-first Windows desktop tool. Its source being public does not upload the user's local data.
+扣舷-数字节律 (Digital Rhythm) is a local-first Windows desktop tool. No project-hosted backend receives your activity data.
 
 ## Collected on the device
 
-The collector stores timestamped counts of keyboard input events, mouse-button events, and scroll events. It also records the foreground process name, executable path, foreground interval, and collector health state. The current collector does not read typed characters, window titles, browser page content, mouse coordinates, or screen images.
+The collector stores 1-second aggregated counts of keyboard presses, mouse clicks, and scroll events, along with the foreground process name, executable path, foreground interval, and collector health state (running, locked, sleeping, degraded, unknown). The collector never reads typed characters, key codes, window titles, browser page content, mouse coordinates, or screenshots.
 
-The app's SQLite database, settings, icon cache, and local diagnostic files live under the application data directory. Source runs use data/ under the repository by default. Set INTERACTION_RHYTHM_DATA_DIR to an absolute path to choose a different directory. Do not point tests at a real user data directory.
+All runtime artifacts (`tracker.db`, `settings.json`, `icons/`, local diagnostics) stay inside the local data directory. Source runs default to `data/` under the repository; set `INTERACTION_RHYTHM_DATA_DIR` to an absolute path to isolate development or test runs.
 
-Legacy databases imported from older versions may contain historical window-title values. The app provides a privacy action to clear those old values. Newly collected foreground sessions store an empty title.
+Legacy databases imported from older versions may contain historical window-title values. Settings → Privacy provides a one-click action to clear those legacy values; newly collected records always store an empty title.
 
-## Optional outbound data
+## Local read-only MCP access (`--mcp`)
 
-No project-hosted backend receives activity data.
+`InteractionRhythm.exe --mcp` (or `python main.py --mcp`) exposes a local stdio Model Context Protocol server for AI Agents running on your own machine:
 
-- **AI replay and deep reads:** When a user configures a provider and API key and requests an AI replay or deep read, the app sends an allowlisted summary to that selected provider. It can include per-application display names and counts, foreground durations and segments, hourly distribution, personal comparisons, coverage facts, reviewed theory cards, and user-authored corrections or a custom Agent prompt. It does not send executable paths, raw key events, typed characters, mouse coordinates, screenshots, window titles, or browser page content. Provider terms and retention apply to data sent to that provider.
-- **Email reports:** A user must configure SMTP or QQ Agent Mail, verify the recipient, and enable a subscription or request a report. A report contains daily keyboard/mouse counts, click and scroll counts when available, foreground duration, collector coverage, and observed time boundaries. It omits per-app names, executable paths, window titles, and raw event records. The chosen email transport and mailbox provider process the report.
-- **Local AI API key:** The optional AI key is stored in the local settings file. Protect the operating-system account and app data directory. Email configuration uses Windows user-scoped DPAPI protection; QQ Agent Mail credentials use the external CLI's own account storage.
+- Opens `tracker.db` strictly in SQLite read-only URI mode (`mode=ro` + `PRAGMA query_only=ON`).
+- Returns only aggregated counts, four-layer durations, work waves, app fingerprints, switch loops, and 28-day baselines.
+- Respects `hidden_apps` masking and never exposes typed text, window titles, cursor coordinates, executable paths, or API keys.
+- Data shared with your chosen local or cloud AI Agent is governed by that client's own privacy policy once you invoke it.
 
-The source release includes the email and AI code paths, but source availability alone is not evidence of independent real-recipient acceptance for a particular configuration.
+## Optional in-app cloud AI replay
+
+- Disabled by default when no API key is configured; local deterministic replay works completely offline.
+- When you explicitly configure a provider and API key and request an AI replay, only the allowlisted aggregate summary (previewable in Settings) is sent to your chosen provider. It excludes key values, input text, executable paths, mouse coordinates, screenshots, window titles, and browser content.
+- The legacy email-subscription subsystem and external mail CLI transport have been removed in `v0.3.0`.
 
 ## User controls
 
-Users can disable AI/cloud use, remove the configured API key, change or disable report subscriptions, export or back up local data, clear legacy title values, and fully exit the app from the tray menu. App feedback is stored locally and is not automatically uploaded.
+Users can keep the app 100% offline, mask sensitive applications via `hidden_apps`, export or back up local data, clear legacy titles, remove API keys, and completely stop collection at any time from the system tray menu.

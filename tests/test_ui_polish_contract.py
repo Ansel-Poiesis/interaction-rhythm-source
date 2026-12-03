@@ -29,6 +29,19 @@ class AutostepHookTests(unittest.TestCase):
         self.assertIn("function runAutostep()", self.index)
         self.assertIn("autostep", self.index)
         self.assertIn("runAutostep();", self.index)
+        self.assertIn("window.__DR_FIXTURE_MODE__", self.index)
+        self.assertIn("__DR_FIXTURE_MODE__", self.fixture)
+
+    def test_handbook30_a11y_and_dialog_regressions(self):
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        app_js = (REPO_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("maximum-scale=1", html)
+        self.assertNotIn("user-scalable=no", html)
+        self.assertIn('id="inline-dialog"', html)
+        self.assertNotIn("window.confirm(", app_js)
+        self.assertNotIn("window.prompt(", app_js)
+        self.assertNotIn("$('lg-less').textContent=t('less')", app_js)
+        self.assertNotIn("$('lg-more').textContent=t('more')", app_js)
 
     def test_ui_polish_contract_v0115(self):
         self.assertIn(".settings-action.danger", self.index)

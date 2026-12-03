@@ -220,10 +220,19 @@ class HiddenAppsSettingsTests(unittest.TestCase):
         import settings as settings_mod
 
         importlib.reload(settings_mod)
+        cls._run_patches = [
+            patch.object(settings_mod, "_read_run_value", return_value=""),
+            patch.object(settings_mod, "_write_run_value"),
+            patch.object(settings_mod, "_delete_run_value"),
+        ]
+        for p in cls._run_patches:
+            p.start()
         cls.settings = settings_mod
 
     @classmethod
     def tearDownClass(cls):
+        for p in reversed(getattr(cls, "_run_patches", [])):
+            p.stop()
         if cls._previous_data_dir is None:
             os.environ.pop(DATA_DIR_ENV, None)
         else:

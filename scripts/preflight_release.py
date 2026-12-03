@@ -19,6 +19,7 @@ FORBIDDEN_EXACT = {
     "settings.json",
     "email-reports.json",
     "email-reports.tmp",
+    "agently-cli.exe",
     "update-cache.json",
     "last-update.log",
     "last-update-state.json",

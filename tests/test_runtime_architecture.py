@@ -1065,8 +1065,10 @@ class AIOutputContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir, patch.object(
             settings, "_settings_path", return_value=Path(temp_dir) / "settings.json"
         ), patch.object(settings, "_read_run_value", return_value=""), patch.object(
+            settings, "_write_run_value"
+        ) as write_run, patch.object(
             settings, "_delete_run_value"
-        ):
+        ) as delete_run:
             saved = settings.save_settings({
                 "ai_provider": "deepseek",
                 "ai_base_url": "https://example.test/v1",
@@ -1074,11 +1076,18 @@ class AIOutputContractTests(unittest.TestCase):
                 "ai_api_key": "persisted-secret",
             })
             serialized = (Path(temp_dir) / "settings.json").read_text(encoding="utf-8")
+            public = settings.public_settings(saved)
 
         self.assertEqual(saved["ai_provider"], "deepseek")
         self.assertEqual(saved["ai_api_key"], "persisted-secret")
-        self.assertIn('"ai_api_key": "persisted-secret"', serialized)
+        self.assertNotIn("persisted-secret", serialized)
+        self.assertIn("ai_api_key_protected", serialized)
         self.assertIn("ai_base_url", serialized)
+        self.assertEqual(public["ai_api_key"], "")
+        self.assertTrue(public["ai_api_key_configured"])
+        self.assertNotIn("ai_api_key_protected", public)
+        write_run.assert_not_called()
+        delete_run.assert_not_called()
 
     def test_deterministic_fallback_has_sentence_level_provenance(self):
         result = mimo_client._factual_replay(self.context, "fixture")

@@ -53,16 +53,20 @@ class ReplayJobManager:
         self._worker.start()
 
     def submit(self, date: str) -> dict:
-        job_id = uuid.uuid4().hex
-        now = time.time()
-        record = {
-            "job_id": job_id,
-            "date": date,
-            "status": "queued",
-            "created_at": now,
-            "updated_at": now,
-        }
         with self._lock:
+            # 进行中的同日期任务幂等去重，防止双击触发双倍云端计费。
+            for existing in self._jobs.values():
+                if existing.get("date") == date and existing.get("status") in {"queued", "running"}:
+                    return dict(existing)
+            job_id = uuid.uuid4().hex
+            now = time.time()
+            record = {
+                "job_id": job_id,
+                "date": date,
+                "status": "queued",
+                "created_at": now,
+                "updated_at": now,
+            }
             self._prune_locked()
             self._jobs[job_id] = record
             self._events[job_id] = threading.Event()
@@ -144,19 +148,33 @@ class AgentDeepReadJobManager:
         self._worker.start()
 
     def submit(self, end_date: str, purpose_id: str, thinking_enabled: bool = False, scope: str = "week") -> dict:
-        job_id = uuid.uuid4().hex
-        now = time.time()
-        record = {
-            "job_id": job_id,
-            "end_date": str(end_date or "").strip(),
-            "purpose_id": str(purpose_id or "").strip(),
-            "thinking_enabled": bool(thinking_enabled),
-            "scope": scope if scope in {"day", "week"} else "week",
-            "status": "queued",
-            "created_at": now,
-            "updated_at": now,
-        }
+        norm_end_date = str(end_date or "").strip()
+        norm_purpose = str(purpose_id or "").strip()
+        norm_thinking = bool(thinking_enabled)
+        norm_scope = scope if scope in {"day", "week"} else "week"
         with self._lock:
+            # 同参数在途任务去重，防止连续点击触发重复外部模型请求。
+            for existing in self._jobs.values():
+                if (
+                    existing.get("status") in {"queued", "running"}
+                    and existing.get("end_date") == norm_end_date
+                    and existing.get("purpose_id") == norm_purpose
+                    and existing.get("thinking_enabled") == norm_thinking
+                    and existing.get("scope") == norm_scope
+                ):
+                    return dict(existing)
+            job_id = uuid.uuid4().hex
+            now = time.time()
+            record = {
+                "job_id": job_id,
+                "end_date": norm_end_date,
+                "purpose_id": norm_purpose,
+                "thinking_enabled": norm_thinking,
+                "scope": norm_scope,
+                "status": "queued",
+                "created_at": now,
+                "updated_at": now,
+            }
             self._prune_locked()
             self._jobs[job_id] = record
             self._events[job_id] = threading.Event()
@@ -239,15 +257,16 @@ class ApplicationService:
         self.shutdown_callback = shutdown_callback
         self.replay_jobs = ReplayJobManager(self._generate_replay)
         self.agent_jobs = AgentDeepReadJobManager(self._generate_agent_deep_read)
-        self.email_reports = None
-        self._email_reports_lock = threading.Lock()
+        self._store_lock = threading.Lock()
+        self._backup_manager_instance = None
+        self._feedback_store_instance = None
+        self._compact_lock = threading.Lock()
 
-    def email_report_manager(self):
-        with self._email_reports_lock:
-            if self.email_reports is None:
-                from interaction_rhythm.email_reports import EmailReports
-                self.email_reports = EmailReports(self.db)
-            return self.email_reports
+    @staticmethod
+    def mcp_config() -> dict:
+        from interaction_rhythm.mcp_server import build_mcp_client_config
+
+        return {"ok": True, **build_mcp_client_config()}
 
     def _generate_agent_deep_read(self, payload: dict) -> dict:
         from mimo_client import agent_deep_read
@@ -390,7 +409,17 @@ class ApplicationService:
         return self.db.export_data(days)
 
     def day_replay(self, date: str) -> dict:
-        return self.db.day_replay(date)
+        replay = self.db.day_replay(date)
+        if isinstance(replay, dict) and hasattr(self.db, "_conn"):
+            try:
+                from interaction_rhythm.rhythm_analytics import build_day_rhythm_profile
+                from settings import get_settings
+
+                hidden = get_settings().get("hidden_apps") or []
+                replay["rhythm_profile"] = build_day_rhythm_profile(self.db, date, hidden_apps=hidden)
+            except Exception:
+                pass
+        return replay
 
     def ai_config(self) -> dict:
         from interaction_rhythm.ai_config import load_ai_config, public_base_url
@@ -437,10 +466,20 @@ class ApplicationService:
             purpose_id,
             REVIEWED_THEORY_CARDS,
         )
-        return apply_user_corrections(
+        updated = apply_user_corrections(
             feed,
             self.db.list_agent_corrections(end_date, purpose_id),
         )
+        if isinstance(updated, dict) and hasattr(self.db, "_conn"):
+            try:
+                from interaction_rhythm.rhythm_analytics import build_week_rhythm_profile
+                from settings import get_settings
+
+                hidden = get_settings().get("hidden_apps") or []
+                updated["rhythm_profile"] = build_week_rhythm_profile(self.db, end_date, 7, hidden_apps=hidden)
+            except Exception:
+                pass
+        return updated
 
     def agent_day(self, date: str) -> dict:
         """Return the complete, traceable single-day Agent evidence surface."""
@@ -474,9 +513,9 @@ class ApplicationService:
 
     @staticmethod
     def settings() -> dict:
-        from settings import get_settings
+        from settings import get_settings, public_settings
 
-        payload = get_settings()
+        payload = public_settings(get_settings())
         # 数据目录是只读本机事实，随设置一并返回供设置页展示；
         # save_settings 只接受白名单键，该字段不会回写。
         import sys
@@ -492,9 +531,9 @@ class ApplicationService:
 
     @staticmethod
     def save_settings(body: dict) -> dict:
-        from settings import save_settings
+        from settings import public_settings, save_settings
 
-        return {"ok": True, "settings": save_settings(body)}
+        return {"ok": True, "settings": public_settings(save_settings(body))}
 
     @staticmethod
     def update_check() -> dict:
@@ -514,33 +553,65 @@ class ApplicationService:
         return install_update_async(manifest, self.shutdown_callback)
 
     def compact_database(self) -> dict:
-        """VACUUM the SQLite database to reclaim space freed by cleanup."""
-        before = self.db.file_size()
-        self.db.compact()
-        return {
-            "ok": True,
-            "before_bytes": before,
-            "after_bytes": self.db.file_size(),
-        }
+        """Optimize redundant historical rows and VACUUM the SQLite database."""
+        if not self._compact_lock.acquire(blocking=False):
+            raise RuntimeError("数据库整理正在进行中，请稍候")
+        try:
+            before = self.db.file_size()
+            summary = self.db.compact()
+            after = self.db.file_size()
+            return {
+                "ok": True,
+                "before_bytes": before,
+                "after_bytes": after,
+                "freed_bytes": max(0, before - after),
+                "summary": summary if isinstance(summary, dict) else {},
+            }
+        finally:
+            self._compact_lock.release()
 
     def delete_historical_window_titles(self) -> dict:
         deleted = self.db.delete_historical_window_titles()
         return {"ok": True, "deleted_rows": deleted}
 
     def _data_backup_manager(self) -> "DataBackupManager":
-        from config import APP_VERSION
-        from interaction_rhythm.data_backup import DataBackupManager
+        with self._store_lock:
+            if self._backup_manager_instance is not None:
+                return self._backup_manager_instance
+            from config import APP_VERSION
+            from interaction_rhythm.data_backup import DataBackupManager
 
-        def _pause():
-            try:
-                self.db.checkpoint()
-            except Exception:
-                pass
+            db_path = getattr(self.db, "path", None)
+            data_dir = db_path.parent if db_path is not None else None
 
-        return DataBackupManager(
-            app_version=APP_VERSION,
-            pause_callback=_pause,
-        )
+            def _pause_backup():
+                checkpoint = getattr(self.db, "checkpoint", None)
+                if checkpoint:
+                    try:
+                        checkpoint()
+                    except Exception:
+                        pass
+
+            def _pause_restore():
+                suspend = getattr(self.db, "suspend_for_restore", None)
+                if suspend:
+                    suspend()
+                else:
+                    _pause_backup()
+
+            def _resume_restore():
+                resume = getattr(self.db, "resume_after_restore", None)
+                if resume:
+                    resume()
+
+            self._backup_manager_instance = DataBackupManager(
+                data_dir=data_dir,
+                app_version=APP_VERSION,
+                pause_callback=_pause_backup,
+                restore_pause_callback=_pause_restore,
+                restore_resume_callback=_resume_restore,
+            )
+            return self._backup_manager_instance
 
     def list_data_backups(self) -> dict:
         manager = self._data_backup_manager()
@@ -578,10 +649,19 @@ class ApplicationService:
         return manager.delete_backup(backup_id)
 
     def _feedback_store(self) -> "FeedbackStore":
-        from config import APP_VERSION
-        from interaction_rhythm.feedback import FeedbackStore
+        with self._store_lock:
+            if self._feedback_store_instance is not None:
+                return self._feedback_store_instance
+            from config import APP_VERSION
+            from interaction_rhythm.feedback import FeedbackStore
 
-        return FeedbackStore(app_version=APP_VERSION)
+            db_path = getattr(self.db, "path", None)
+            data_dir = db_path.parent if db_path is not None else None
+            self._feedback_store_instance = FeedbackStore(
+                data_dir=data_dir,
+                app_version=APP_VERSION,
+            )
+            return self._feedback_store_instance
 
     def save_feedback(self, body: dict) -> dict:
         if not isinstance(body, dict):

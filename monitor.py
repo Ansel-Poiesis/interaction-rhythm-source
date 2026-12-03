@@ -6,7 +6,7 @@ import threading
 import time
 from datetime import datetime
 
-from config import POLL_INTERVAL, BATCH_INTERVAL
+from config import POLL_INTERVAL, BATCH_INTERVAL, SYSTEM_STATE_POLL_INTERVAL
 from interaction_rhythm.collector import CollectorAdapter
 from interaction_rhythm.observations import (
     ForegroundSnapshot,
@@ -64,7 +64,16 @@ WM_MOUSEHWHEEL = 0x020E
 EVENT_SYSTEM_FOREGROUND = 0x0003
 WINEVENT_OUTOFCONTEXT = 0x0000
 DESKTOP_SWITCHDESKTOP = 0x0100
+SPI_GETSCREENSAVERRUNNING = 0x0072
 SLEEP_GAP_SECONDS = 15.0
+_LOCK_SCREEN_PROCESSES = frozenset({"lockapp.exe", "logonui.exe"})
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("dwTime", wintypes.DWORD),
+    ]
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -140,7 +149,12 @@ if _HAS_WIN32:
     user32.SwitchDesktop.restype = wintypes.BOOL
     user32.CloseDesktop.argtypes = [wintypes.HANDLE]
     user32.CloseDesktop.restype = wintypes.BOOL
+    user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+    user32.SystemParametersInfoW.restype = wintypes.BOOL
+    user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+    user32.GetLastInputInfo.restype = wintypes.BOOL
 
+    kernel32.GetTickCount.restype = wintypes.DWORD
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -561,7 +575,7 @@ class WindowMonitor:
                 self._observe()
             except Exception as exc:
                 # 与 SystemStateMonitor._loop 同防护：观察失败不得杀死看门狗线程
-                # 捕获异常并记录 degraded 状态后继续下一轮，避免单次错误终止采集。
+                # （2026-10-31 P1 的同族失效模式），失败留痕并继续下一轮。
                 try:
                     self._db.record_collector_state(
                         "foreground_watcher",
@@ -719,6 +733,39 @@ class ObservationWriter:
         return self._healthy
 
 
+def _foreground_process_name() -> str:
+    if not _HAS_WIN32:
+        return ""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        path = _query_process_path(int(pid.value))
+        return ntpath.basename(path) if path else ""
+    except Exception:
+        return ""
+
+
+def system_idle_seconds() -> float | None:
+    """基于 Win32 GetLastInputInfo 返回距上次键鼠输入的秒数。"""
+    if not _HAS_WIN32:
+        return None
+    try:
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        now_tick = int(kernel32.GetTickCount())
+        elapsed_ms = (now_tick - int(info.dwTime)) & 0xFFFFFFFF
+        return round(elapsed_ms / 1000.0, 2)
+    except Exception:
+        return None
+
+
 def _desktop_state() -> str:
     if not _HAS_WIN32:
         return "unknown"
@@ -727,7 +774,16 @@ def _desktop_state() -> str:
         desktop = user32.OpenInputDesktop(0, False, DESKTOP_SWITCHDESKTOP)
         if not desktop:
             return "locked"
-        return "running" if user32.SwitchDesktop(desktop) else "locked"
+        if not user32.SwitchDesktop(desktop):
+            return "locked"
+        # Windows 11 现代锁屏（LockApp.exe）和屏保可能仍在默认桌面渲染，单独判为 locked。
+        ss_running = wintypes.BOOL(0)
+        if user32.SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, ctypes.byref(ss_running), 0) and ss_running.value:
+            return "locked"
+        fg_name = _foreground_process_name().lower()
+        if fg_name in _LOCK_SCREEN_PROCESSES:
+            return "locked"
+        return "running"
     except Exception:
         return "unknown"
     finally:
@@ -761,6 +817,7 @@ class SystemStateMonitor:
         self._thread = None
         self._lock = threading.RLock()
         self._explicit_suspend = False
+        self._display_off = False
         self._event_counts: dict[str, int] = {}
         self._deduplicated_event_counts: dict[str, int] = {}
         self._boundary_error_count = 0
@@ -901,6 +958,23 @@ class SystemStateMonitor:
                 else:
                     self._transition(next_state, now, "wts_session_connect")
                     self._notify_boundary(self._resume_observation, now)
+            elif kind == "display_off":
+                if self._display_off or self._state in {"locked", "sleeping", "paused"}:
+                    self._count_event(kind, deduplicated=True)
+                    self._display_off = True
+                else:
+                    self._notify_boundary(self._pause_observation, now)
+                    self._transition("sleeping", now, "power_display_off")
+                    self._display_off = True
+            elif kind == "display_on":
+                if not self._display_off:
+                    self._count_event(kind, deduplicated=True)
+                else:
+                    self._display_off = False
+                    next_state = resolved_state or self._resolved_state()
+                    self._transition(next_state, now, "power_display_on")
+                    if next_state not in {"locked", "sleeping", "paused", "unknown"}:
+                        self._notify_boundary(self._resume_observation, now)
             elif kind == "session_logoff":
                 self._notify_boundary(self._pause_observation, now)
                 self._transition("paused", now, "wts_session_logoff")
@@ -922,7 +996,7 @@ class SystemStateMonitor:
                 if self._last_monotonic is not None
                 else monotonic_now
             )
-            if self._explicit_suspend and gap <= SLEEP_GAP_SECONDS:
+            if (self._explicit_suspend or self._display_off) and gap <= SLEEP_GAP_SECONDS:
                 return
             if gap > SLEEP_GAP_SECONDS and self._last_wall:
                 if self._state == "sleeping":
@@ -979,11 +1053,11 @@ class SystemStateMonitor:
             self._segment_start = None
 
     def _loop(self):
-        while not self._stop.wait(1.0):
+        while not self._stop.wait(SYSTEM_STATE_POLL_INTERVAL):
             try:
                 self._tick(local_now(), time.monotonic())
             except Exception as exc:
-                # 单次 tick 异常（如瞬时 SQLite 错误）不得终止系统状态监控线程，
+                # 2026-10-31 P1：单次 tick 异常（如瞬时 SQLite 错误）曾永久杀死本线程，
                 # 造成之后数小时输入持续落库、system 健康区间却静默缺失。失败必须留痕并继续。
                 try:
                     self._db.record_collector_state(

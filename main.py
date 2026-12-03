@@ -1,6 +1,7 @@
 ﻿"""扣舷-数字节律 - 主入口（原生桌面客户端）。"""
 import json
 import secrets
+import subprocess
 import sys
 from datetime import datetime
 import os
@@ -10,7 +11,14 @@ import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from config import PORT, APP_NAME, APP_MUTEX_NAME, DB_RETENTION_DAYS, HOURLY_RETENTION_DAYS
+from config import (
+    PORT,
+    APP_NAME,
+    APP_MUTEX_NAME,
+    DB_RETENTION_DAYS,
+    HOURLY_RETENTION_DAYS,
+    UI_WINDOW_IDLE_EXIT_SECONDS,
+)
 from diagnostics import log_event, log_exception
 from db import DB
 from startup_guard import (
@@ -105,10 +113,10 @@ def _local_db_last_activity():
         try:
             row = conn.execute(
                 "SELECT MAX(t) FROM ("
-                "  SELECT started_at AS t FROM foreground_intervals "
-                "  UNION ALL SELECT ts FROM keystrokes "
-                "  UNION ALL SELECT ts FROM mouse_events "
-                "  UNION ALL SELECT started_at FROM interaction_buckets"
+                "  SELECT MAX(started_at) AS t FROM foreground_intervals "
+                "  UNION ALL SELECT MAX(ts) FROM keystrokes "
+                "  UNION ALL SELECT MAX(ts) FROM mouse_events "
+                "  UNION ALL SELECT MAX(started_at) FROM interaction_buckets"
                 ")"
             ).fetchone()
         finally:
@@ -248,6 +256,202 @@ def request_existing_instance_exit(timeout: float = 2.0) -> bool:
             return 200 <= response.status < 300
     except Exception:
         return False
+
+
+def request_existing_instance_open_ui(timeout: float = 1.5) -> bool:
+    """通知运行中的常驻采集守护进程按需弹出或聚焦独立 UI 窗口进程。"""
+    token = None
+    try:
+        token_file = data_path() / "shutdown.token"
+        if token_file.exists():
+            token = token_file.read_text(encoding="utf-8").strip()
+    except Exception:
+        token = None
+    if not token:
+        return False
+    try:
+        payload = json.dumps({"token": token}).encode("utf-8")
+        req = Request(
+            f"http://127.0.0.1:{PORT}/api/internal/open-ui",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=timeout) as response:
+            return 200 <= response.status < 300
+    except Exception:
+        return False
+
+
+def _resolve_icon_paths(allow_generate: bool = False) -> tuple[Path | None, Path | None]:
+    """解析应用图标与标题栏图标；默认不触发 PIL 导入以保持常驻内存极低。"""
+    frozen = getattr(sys, "frozen", False)
+    title_icon_path: Path | None = data_path() / "interaction-rhythm-title.png"
+    if frozen:
+        icon_candidates = [
+            Path(sys.executable).with_suffix(".ico"),
+            Path(sys.executable).parent / "InteractionRhythm.ico",
+            data_path() / f"{APP_NAME}.ico",
+        ]
+        icon_path = next((p for p in icon_candidates if p.exists() and p.stat().st_size >= 1024), None)
+        if not title_icon_path.exists():
+            title_icon_path = None
+        return icon_path, title_icon_path
+
+    bundled_icon = resource_path("app.ico")
+    icon_path: Path | None = bundled_icon if bundled_icon.exists() else data_path() / f"{APP_NAME}.ico"
+    if not icon_path.exists() or icon_path.stat().st_size < 1024:
+        if allow_generate:
+            try:
+                from tray import make_ico
+                make_ico(str(icon_path))
+            except Exception as e:
+                print(f"[{APP_NAME}] 图标生成失败: {e}")
+                log_exception("icon_generate_failed", e)
+                icon_path = None
+        else:
+            icon_path = None
+    if not title_icon_path.exists():
+        if allow_generate:
+            try:
+                from tray import make_icon
+                make_icon(96).save(title_icon_path, "PNG")
+            except Exception as e:
+                print(f"[{APP_NAME}] 标题栏图标生成失败: {e}")
+                log_exception("title_icon_generate_failed", e)
+                title_icon_path = None
+        else:
+            title_icon_path = None
+    return icon_path, title_icon_path
+
+
+def _parse_ui_window_port(argv: list[str]) -> int:
+    for idx, arg in enumerate(argv):
+        if arg == "--port" and idx + 1 < len(argv):
+            try:
+                return int(argv[idx + 1])
+            except ValueError:
+                pass
+        if arg.startswith("--port="):
+            try:
+                return int(arg.split("=", 1)[1])
+            except ValueError:
+                pass
+    return PORT
+
+
+def _resolve_initial_theme() -> str:
+    """在创建原生窗口前解析当前主题（light/dark），避免白屏或明暗反转闪烁。"""
+    try:
+        import settings as app_settings
+
+        choice = str(app_settings.get_settings().get("theme") or "light").strip().lower()
+    except Exception:
+        choice = "light"
+    if choice in {"light", "dark"}:
+        return choice
+    if os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return "light" if int(val) else "dark"
+        except Exception:
+            pass
+    return "light"
+
+
+def _run_ui_window_mode(port: int) -> None:
+    """独立按需 UI 子进程：零闪烁首绘 + 方案 A 热隐藏 5 分钟秒开，超时自动退出彻底归还内存。"""
+    set_windows_app_id()
+    set_kill_children_on_exit()
+    initial_theme = _resolve_initial_theme()
+    log_event(
+        "ui_window_start_begin",
+        {
+            "port": port,
+            "pid": os.getpid(),
+            "theme": initial_theme,
+            "idle_exit_seconds": UI_WINDOW_IDLE_EXIT_SECONDS,
+        },
+    )
+    icon_path, title_icon_path = _resolve_icon_paths(allow_generate=True)
+    try:
+        from window import create_window
+
+        _, window_start = create_window(
+            port,
+            icon_path=str(icon_path) if icon_path else None,
+            title_icon_path=str(title_icon_path) if title_icon_path else None,
+            start_hidden=False,
+            close_action="exit",
+            initial_theme=initial_theme,
+            idle_exit_seconds=UI_WINDOW_IDLE_EXIT_SECONDS,
+            reveal_on_ready=True,
+        )
+        window_start()
+    except Exception as exc:
+        log_exception("ui_window_start_failed", exc)
+        raise
+    finally:
+        log_event("ui_window_exited", {"port": port, "pid": os.getpid()})
+
+
+class _UIWindowLauncher:
+    """由常驻后台守护进程按需拉起并管理独立 --ui-window 子进程。"""
+
+    def __init__(self, port: int):
+        self._port = int(port)
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+    def _command(self) -> list[str]:
+        if getattr(sys, "frozen", False):
+            return [sys.executable, "--ui-window", "--port", str(self._port)]
+        return [sys.executable, str(Path(__file__).resolve()), "--ui-window", "--port", str(self._port)]
+
+    def open(self) -> bool:
+        if restore_existing_window(retries=0, delay=0.05, require_server=False):
+            return True
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                # 子进程正在启动中：短暂等待其窗口句柄就绪并置前，避免重复拉起。
+                pass
+            else:
+                try:
+                    self._proc = subprocess.Popen(
+                        self._command(),
+                        cwd=str(Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent),
+                        env=dict(os.environ),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    log_event("ui_window_spawned", {"pid": self._proc.pid, "port": self._port})
+                    return True
+                except Exception as exc:
+                    log_exception("ui_window_spawn_failed", exc)
+                    self._proc = None
+                    return False
+        return restore_existing_window(retries=8, delay=0.15, require_server=False)
+
+    def close(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 def _force_terminate_other_instance() -> bool:
@@ -404,18 +608,41 @@ def _show_port_conflict_dialog(error_text: str = ""):
         pass
 
 
+def _parse_mcp_data_dir(argv: list[str]) -> Path | None:
+    for idx, arg in enumerate(argv):
+        if arg == "--data-dir" and idx + 1 < len(argv):
+            return Path(argv[idx + 1])
+        if arg.startswith("--data-dir="):
+            return Path(arg.split("=", 1)[1])
+    return None
+
+
 def main():
+    if "--mcp" in sys.argv[1:]:
+        from interaction_rhythm.mcp_server import run_mcp_server
+
+        custom_dir = _parse_mcp_data_dir(sys.argv[1:])
+        target_dir = custom_dir if custom_dir is not None else data_path()
+        raise SystemExit(run_mcp_server(db_path=target_dir / "tracker.db", data_dir=target_dir))
+    if "--ui-window" in sys.argv[1:]:
+        _run_ui_window_mode(_parse_ui_window_port(sys.argv[1:]))
+        return
+
     set_windows_app_id()
+    set_kill_children_on_exit()
     background_start = any(arg in ("--background", "--hidden", "--tray") for arg in sys.argv[1:])
     log_event("startup_begin", {"background": background_start, "argv": sys.argv[1:]})
     if not acquire_single_instance_lock():
         log_event("startup_existing_instance", {"background": background_start})
         if not background_start:
-            if restore_existing_window(retries=10, delay=0.1, require_server=False):
+            if restore_existing_window(retries=3, delay=0.1, require_server=False):
                 return
-            # 已有实例但窗口不可用（WebView 未加载/无窗口）。先判断采集是否真的
-            # 停止：窗口空壳但采集正常时不应接管（杀实例会中断采集、丢时段数据），
-            # 只提示并退出；只有采集已停摆（stale）且不在冷却期才接管。
+            # 常驻守护进程默认不驻留 WebView2 窗口：若采集健康，直接发信号按需拉起独立 UI 窗口。
+            if request_existing_instance_open_ui():
+                log_event("startup_existing_daemon_opened_ui")
+                return
+            # 已有实例但窗口不可用且无法拉起 UI。先判断采集是否真的停止：
+            # 采集正常时不应接管（杀实例会中断采集、丢时段数据）；只有采集已停摆（stale）且不在冷却期才接管。
             if not _existing_instance_is_stale():
                 log_event("startup_existing_window_empty_but_collecting")
                 return
@@ -425,7 +652,7 @@ def main():
             log_event("startup_takeover_stale_instance")
             _mark_takeover_attempt()
             evicted = request_existing_instance_exit() or _force_terminate_other_instance()
-            # 旧实例优雅退出（tracker/server stop）可能耗时 10s+，等待时间要给足。
+            # 旧实例优雅退出（tracker/server stop）可能耗时，等待时间要给足。
             if evicted and _retry_acquire_lock(timeout=25.0):
                 pass
             else:
@@ -458,6 +685,10 @@ def main():
     tracker = None
     tracker_lock = threading.Lock()
     server = None
+    tray_icon = None
+    ui_launcher = _UIWindowLauncher(PORT)
+    shutdown_lock = threading.Lock()
+    shutdown_started = False
 
     class TrackerFacade:
         """托盘使用的轻量代理，避免托盘启动时顺手拉起全局监听器。"""
@@ -490,38 +721,77 @@ def main():
             tracker = next_tracker
             return tracker
 
+    def _graceful_teardown(timeout: float = 3.0):
+        """有界优雅退出：先停 UI/采集刷盘/SQLite checkpoint，再停 HTTP 与托盘。"""
+        nonlocal shutdown_started
+        with shutdown_lock:
+            if shutdown_started:
+                return
+            shutdown_started = True
+
+        done = threading.Event()
+
+        def _do_stop():
+            try:
+                ui_launcher.close()
+            except Exception:
+                pass
+            try:
+                if tray_icon is not None:
+                    tray_icon.stop()
+            except Exception:
+                pass
+            try:
+                if tracker:
+                    tracker.stop()
+            except Exception as e:
+                log_exception("shutdown_tracker_stop_failed", e)
+            try:
+                if server:
+                    server.stop()
+            except Exception as e:
+                log_exception("shutdown_server_stop_failed", e)
+            try:
+                db.checkpoint()
+                db.close()
+            except Exception as e:
+                log_exception("shutdown_db_close_failed", e)
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_do_stop, daemon=True)
+        t.start()
+        done.wait(timeout=timeout)
+
     def shutdown(*_):
         print(f"\n[{APP_NAME}] 关闭中...")
         log_event("shutdown_begin")
-        if tracker:
-            tracker.stop()
-        if server:
-            server.stop()
-        try:
-            db.checkpoint()
-            db.close()
-        except Exception as e:
-            log_exception("shutdown_db_close_failed", e)
+        _graceful_teardown(timeout=4.0)
         print(f"[{APP_NAME}] 已退出")
         log_event("shutdown_finished")
-        sys.exit(0)
+        os._exit(0)
 
     def exit_for_update():
         print(f"\n[{APP_NAME}] 准备安装更新...")
         log_event("update_shutdown_begin")
-        # 快速退出路径：直接终止进程。SQLite WAL 保证已提交事务持久（下次打开
-        # 自动重放），避免 tracker flush / DB checkpoint 因锁等待阻塞接管或更新。
+        # 有界刷盘（上限 3.0 秒）：兼顾零丢数据与不阻塞更新/接管。
+        _graceful_teardown(timeout=3.0)
         log_event("update_shutdown_exit")
         os._exit(0)
 
     log_event("startup_server_binding", {"port": PORT})
-    server = None
     conflict = None
     # 第三方程序可能短暂占用本机端口；后台启动做有界重试（6 次、间隔 30 秒），
     # 避免一次瞬时端口冲突造成长时间采集断档；前台启动保持立即反馈。
     for attempt in range(1, 7 if background_start else 2):
         try:
-            server = StatsServer(db, PORT, shutdown_callback=exit_for_update, shutdown_token=_SHUTDOWN_TOKEN)
+            server = StatsServer(
+                db,
+                PORT,
+                shutdown_callback=exit_for_update,
+                shutdown_token=_SHUTDOWN_TOKEN,
+                open_ui_callback=ui_launcher.open,
+            )
             break
         except OSError as e:
             conflict = e
@@ -530,20 +800,17 @@ def main():
             if background_start and attempt < 6:
                 time.sleep(30)
     if server is None:
-        # 已有实例（锁被占）→ 恢复其窗口；否则视为端口被其他程序占用。
-        if background_start or restore_existing_window(retries=10, delay=0.2):
+        # 已有实例（锁被占）→ 恢复/拉起其窗口；否则视为端口被其他程序占用。
+        if background_start or restore_existing_window(retries=5, delay=0.2) or request_existing_instance_open_ui():
             return
         _show_port_conflict_dialog(str(conflict))
         return
 
     server.start()
-    server.service.email_report_manager().start()
 
     def start_tracker_async():
-        import time
-        # 全局键鼠监听和前台窗口探测会让 WebView 启动期抖一下。
-        # 可见启动时等窗口、标题栏、托盘都稳定后再拉起记录器。
-        time.sleep(0.8 if background_start else 6.0)
+        # 守护进程不再加载 WebView2，无需等待 UI 抖动，快速启动采集。
+        time.sleep(0.3)
         try:
             ensure_tracker_started()
         except Exception as e:
@@ -553,8 +820,7 @@ def main():
     threading.Thread(target=start_tracker_async, daemon=True).start()
 
     def import_legacy_async():
-        import time
-        time.sleep(1.2 if background_start else 2.5)
+        time.sleep(1.2)
         if os.getenv("INTERACTION_RHYTHM_DISABLE_LEGACY_IMPORT") == "1":
             log_event("legacy_import_disabled")
             return
@@ -578,12 +844,11 @@ def main():
     threading.Thread(target=import_legacy_async, daemon=True).start()
 
     def cleanup_async():
-        import time
         time.sleep(12)
         try:
             deleted = db.cleanup(DB_RETENTION_DAYS, HOURLY_RETENTION_DAYS)
             db.checkpoint()
-            print(f"[{APP_NAME}] 历史数据清理完成，删除 {deleted} 行")
+            print(f"[{APP_NAME}] 历史数据清理完成，整理/删除 {deleted} 行")
         except Exception as e:
             print(f"[{APP_NAME}] 历史数据清理跳过: {e}")
             log_exception("cleanup_skipped", e)
@@ -596,92 +861,41 @@ def main():
     print(f"[{APP_NAME}] 已启动  http://127.0.0.1:{PORT}")
     log_event("server_started", {"port": PORT})
 
-    # 启动系统托盘（后台加载，避免拖慢窗口显示）
-    def start_tray_async():
+    # 前台双击启动时：守护进程拉起独立 --ui-window 子进程展示界面；
+    # 关闭窗口后子进程退出、100% 释放 WebView2 与 .NET CLR 内存，后台守护与托盘保持轻量采集。
+    if not background_start:
+        threading.Thread(target=ui_launcher.open, daemon=True).start()
+
+    # 主线程直接承载超轻 Win32 原生托盘消息循环（不再常驻 pywebview / .NET / WebView2）。
+    icon_path, _ = _resolve_icon_paths(allow_generate=False)
+    tray_error = data_path() / "tray-error.log"
+    if tray_error.exists():
         try:
-            import time
-            time.sleep(0.4 if background_start else 3.0)
-            tray_error = data_path() / "tray-error.log"
-            if tray_error.exists():
-                tray_error.unlink()
-            from tray import create_tray
-            def tray_shutdown():
-                try:
-                    if server:
-                        server.stop()
-                except Exception:
-                    pass
-
-            _, tray_start = create_tray(TrackerFacade(), PORT, shutdown_callback=tray_shutdown)
-            tray_start()
-        except Exception as e:
-            print(f"[{APP_NAME}] 托盘启动失败: {e}")
-            log_exception("tray_start_failed", e)
-            try:
-                import traceback
-                (data_path() / "tray-error.log").write_text(traceback.format_exc(), encoding="utf-8")
-            except Exception:
-                pass
-
-    tray_thread = threading.Thread(target=start_tray_async, daemon=True)
-    tray_thread.start()
-    print(f"[{APP_NAME}] 系统托盘加载中")
-
-    # 生成应用图标（用于任务栏、窗口和原生标题栏）
-    frozen = getattr(sys, "frozen", False)
-    title_icon_path = data_path() / "interaction-rhythm-title.png"
-    if frozen:
-        icon_candidates = [
-            Path(sys.executable).with_suffix(".ico"),
-            Path(sys.executable).parent / "InteractionRhythm.ico",
-            data_path() / f"{APP_NAME}.ico",
-        ]
-        icon_path = next((path for path in icon_candidates if path.exists() and path.stat().st_size >= 1024), None)
-        if not title_icon_path.exists():
-            title_icon_path = None
-    else:
-        bundled_icon = resource_path("app.ico")
-        icon_path = bundled_icon if bundled_icon.exists() else data_path() / f"{APP_NAME}.ico"
-        if not icon_path.exists() or icon_path.stat().st_size < 1024:
-            try:
-                from tray import make_ico
-                make_ico(str(icon_path))
-            except Exception as e:
-                print(f"[{APP_NAME}] 图标生成失败: {e}")
-                log_exception("icon_generate_failed", e)
-                icon_path = None
-        if not title_icon_path.exists():
-            try:
-                from tray import make_icon
-                make_icon(96).save(title_icon_path, "PNG")
-            except Exception as e:
-                print(f"[{APP_NAME}] 标题栏图标生成失败: {e}")
-                log_exception("title_icon_generate_failed", e)
-                title_icon_path = None
-
-    # 主线程：原生桌面窗口（阻塞直到窗口关闭）
-    window_started = False
+            tray_error.unlink()
+        except OSError:
+            pass
     try:
-        from window import create_window
-        _, window_start = create_window(
-            PORT,
-            icon_path=str(icon_path) if icon_path else None,
-            title_icon_path=str(title_icon_path) if title_icon_path else None,
-            start_hidden=background_start,
-        )
-        log_event("window_start_begin", {"background": background_start})
-        window_start()  # 阻塞主线程
-        window_started = True
-    except Exception as e:
-        print(f"[{APP_NAME}] 窗口启动失败: {e}")
-        log_exception("window_start_failed", e)
+        from tray import create_tray
 
-    if window_started or not background_start:
-        # 窗口正常关闭后清理；前台实例窗口失败也退出（用户需要看到错误反馈）。
+        tray_icon, tray_start = create_tray(
+            TrackerFacade(),
+            PORT,
+            shutdown_callback=shutdown,
+            open_dashboard_callback=ui_launcher.open,
+            icon_path=str(icon_path) if icon_path else None,
+        )
+        log_event("daemon_tray_start_begin", {"background": background_start})
+        tray_start()  # 阻塞主线程直到托盘退出或收到关机信号
         shutdown()
-    else:
-        # 后台/托盘实例窗口失败（如 WebView2 初始化失败）时，采集与本地服务不能停：
-        # 窗口只是展示层，tracker/server/托盘应继续运行，避免时段数据再次丢失。
+    except Exception as e:
+        print(f"[{APP_NAME}] 托盘启动失败: {e}")
+        log_exception("tray_start_failed", e)
+        try:
+            import traceback
+            tray_error.write_text(traceback.format_exc(), encoding="utf-8")
+        except Exception:
+            pass
+        # 托盘失败时采集与本地服务不能停：保活主线程继续采集。
         log_event("background_window_failed_keep_running")
         _keep_running_after_window_failure(server, tracker, db)
 
