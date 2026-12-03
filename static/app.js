@@ -79,7 +79,8 @@ function applyLanguage(){
   setText('heat-month-btn',t('month'));
   setText('heat-year-btn',t('year'));
   updateHeatPeriodControls();
-  var legend=document.querySelectorAll('.heat-legend span'); if(legend[0])legend[0].textContent=t('less'); if(legend[1])legend[1].textContent=t('more');
+  setText('lg-less',t('legendLess'));
+  setText('lg-more',t('legendMore'));
   syncAgentChrome();
   var empty=document.querySelector('.app-list .empty'); if(empty)empty.textContent=t('waiting');
   var toastBtns=document.querySelectorAll('.update-actions button');
@@ -758,14 +759,28 @@ function renderAgentWeekCard(feed){
   var inputAvg=summary.days?Math.round(summary.input_events/summary.days):0;
   var fgAvg=summary.days?Math.round((summary.foreground_seconds/60)/summary.days):0;
   var validText=qualified!==null&&observed!==null?esc(fmtNum(qualified)+'/'+fmtNum(observed)):'—';
+  var rp=feed&&feed.rhythm_profile?feed.rhythm_profile:null;
+  var rpTotals=rp&&rp.totals?rp.totals:null;
+  var rpSignals=rp&&Array.isArray(rp.salient_signals)?rp.salient_signals.slice(0,3):[];
+  var cell1Val=rpTotals?fmtNum(rpTotals.avg_daily_keyboard||inputAvg):fmtNum(inputAvg);
+  var cell2Val=rpTotals?fmtMinCompact(rpTotals.present_minutes/(rp.observed_days||summary.days||1)):fmtNum(fgAvg);
+  var cell2Label=rpTotals?t('rhythmPresent'):t('agentWeekDailyForeground');
+  var cell3Val=rp&&typeof rp.dense_share_pct==='number'?(Math.round(rp.dense_share_pct)+'%'):validText;
+  var cell3Label=rp&&typeof rp.dense_share_pct==='number'?t('rhythmDenseShare'):t('agentWeekValidDays');
+  var signalHtml=rpSignals.length
+    ? '<div class="rhythm-signals">'+rpSignals.map(function(s){
+        return '<div class="rhythm-signal-line">'+esc(s&&s.headline||'')+'</div>';
+      }).join('')+'</div>'
+    : '';
   host.innerHTML=
     '<div class="agent-week-head"><b>'+esc(t('agentWeekTitle'))+'</b><span>'+esc(rangeText)+'</span></div>'+
     '<div class="agent-week-grid">'+
-      '<div class="agent-week-cell"><b>'+esc(fmtNum(inputAvg))+'</b><span>'+esc(t('agentWeekDailyInput'))+'</span></div>'+
-      '<div class="agent-week-cell"><b>'+esc(fmtNum(fgAvg))+'</b><span>'+esc(t('agentWeekDailyForeground'))+'</span></div>'+
-      '<div class="agent-week-cell"><b>'+validText+'</b><span>'+esc(t('agentWeekValidDays'))+'</span></div>'+
+      '<div class="agent-week-cell"><b>'+esc(cell1Val)+'</b><span>'+esc(t('agentWeekDailyInput'))+'</span></div>'+
+      '<div class="agent-week-cell"><b>'+esc(cell2Val)+'</b><span>'+esc(cell2Label)+'</span></div>'+
+      '<div class="agent-week-cell"><b>'+esc(cell3Val)+'</b><span>'+esc(cell3Label)+'</span></div>'+
     '</div>'+
-    '<div class="agent-week-foot">'+esc(t('agentWeekPeak'))+' '+esc(peakText)+' · '+esc(t('agentWeekTopApps'))+' '+topApps+'</div>';
+    '<div class="agent-week-foot">'+esc(t('agentWeekPeak'))+' '+esc(peakText)+' · '+esc(t('agentWeekTopApps'))+' '+topApps+'</div>'+
+    signalHtml;
   host.hidden=false;
 }
 
@@ -833,23 +848,23 @@ async function saveAgentCorrection(observation,kind,payload){
   }
 }
 
-function editAgentObservation(index,kind){
+async function editAgentObservation(index,kind){
   var feed=agentObservationFeed;
   var observation=feed&&Array.isArray(feed.observations)?feed.observations[index]:null;
   if(!observation)return;
   if(kind==='correction'){
-    var text=window.prompt(t('agentCorrectionPrompt'),observation.conclusion||'');
+    var text=await openPromptDialog({title:t('agentCorrection'),message:t('agentCorrectionPrompt'),value:observation.conclusion||''});
     if(text===null)return;
     saveAgentCorrection(observation,'correction',{corrected_text:text});
   }else if(kind==='rename'){
-    var label=window.prompt(t('agentRenamePrompt'),observation.user_label||'');
+    var label=await openPromptDialog({title:t('agentRename'),message:t('agentRenamePrompt'),value:observation.user_label||''});
     if(label===null)return;
     saveAgentCorrection(observation,'rename',{label:label});
   }else if(kind==='ignore'){
-    if(!window.confirm(t('agentIgnoreConfirm')))return;
+    if(!await openConfirmDialog({title:t('agentIgnore'),message:t('agentIgnoreConfirm'),danger:true}))return;
     saveAgentCorrection(observation,'ignore',{});
   }else if(kind==='retract'){
-    if(!window.confirm(t('agentRetractConfirm')))return;
+    if(!await openConfirmDialog({title:t('agentRetract'),message:t('agentRetractConfirm'),danger:true}))return;
     saveAgentCorrection(observation,'retract',{});
   }
 }
@@ -1050,12 +1065,16 @@ function renderTrendCard(trend){
     return;
   }
   var en=getLang()==='en';
-  var max=Math.max.apply(null,weeks.map(function(w){return w.avg_daily_input||0}).concat([1]));
-  var latest=weeks[weeks.length-1];
-  var latestAvg=latest.avg_daily_input||0;
   var baselineReady=baseline.median!==null&&baseline.median!==undefined&&baseline.p25!==null&&baseline.p75!==null;
+  // 把个人典型区间上界 p75 纳入纵轴比例尺，防止参考带溢出图表标题。
+  var scaleValues=weeks.map(function(w){return w.avg_daily_input!==null&&w.avg_daily_input!==undefined?Number(w.avg_daily_input):0});
+  if(baselineReady)scaleValues.push(Number(baseline.p75)||0);
+  var max=Math.max.apply(null,scaleValues.concat([1]));
+  var latest=weeks[weeks.length-1];
+  var latestObserved=latest.avg_daily_input!==null&&latest.avg_daily_input!==undefined;
+  var latestAvg=latestObserved?Number(latest.avg_daily_input):0;
   var footText;
-  if(baselineReady){
+  if(baselineReady&&latestObserved){
     var position=latestAvg<baseline.p25?'below':(latestAvg>baseline.p75?'above':'within');
     var positionText={
       below:en?'below your typical range':'低于你的典型范围',
@@ -1063,20 +1082,37 @@ function renderTrendCard(trend){
       within:en?'within your typical range':'在你的典型范围内'
     }[position];
     footText=t('trendWeekAvg')+' '+fmtNum(Math.round(latestAvg))+' · '+positionText+'（'+fmtNum(Math.round(baseline.p25))+'–'+fmtNum(Math.round(baseline.p75))+'）';
+  }else if(!latestObserved){
+    footText=t('trendWeekAvg')+' '+t('trendUnobserved');
   }else{
     footText=t('trendWeekAvg')+' '+fmtNum(Math.round(latestAvg))+' · '+t('agentBaselineFactsOnly').replace(/^[，,]\s*/,'')+'（'+fmtNum(baseline.n_valid_days||0)+'）';
   }
+  var plotHeight=52;
+  var bandHtml='';
+  if(baselineReady){
+    var p25h=Math.min(plotHeight,Math.max(0,Math.round((Number(baseline.p25)||0)/Math.max(1,max)*plotHeight)));
+    var p75h=Math.min(plotHeight,Math.max(p25h+2,Math.round((Number(baseline.p75)||0)/Math.max(1,max)*plotHeight)));
+    var bandBottom=Math.min(p25h,p75h);
+    var bandHeight=Math.min(plotHeight-bandBottom,Math.max(3,p75h-bandBottom));
+    bandHtml='<div class="trend-bar-band" style="height:'+bandHeight+'px;bottom:'+bandBottom+'px"></div>';
+  }
   var bars=weeks.map(function(w){
-    var h=Math.max(2,Math.round((w.avg_daily_input||0)/Math.max(1,max)*54));
-    var band='';
-    if(baselineReady){
-      var p25h=Math.max(2,Math.round((baseline.p25||0)/Math.max(1,max)*54));
-      var p75h=Math.max(2,Math.round((baseline.p75||0)/Math.max(1,max)*54));
-      var bandBottom=Math.min(p25h,p75h);
-      var bandHeight=Math.max(3,Math.abs(p75h-p25h));
-      band='<div class="trend-bar-band" style="height:'+bandHeight+'px;bottom:'+bandBottom+'px;left:6px;right:6px"></div>';
+    var hasVal=w.avg_daily_input!==null&&w.avg_daily_input!==undefined;
+    var val=hasVal?Number(w.avg_daily_input):0;
+    var barEl;
+    var tipText;
+    if(!hasVal){
+      barEl='<div class="trend-bar is-empty"></div>';
+      tipText=w.week_start+' · '+t('trendUnobserved');
+    }else if(val<=0){
+      barEl='<div class="trend-bar is-zero"></div>';
+      tipText=w.week_start+' · 0';
+    }else{
+      var h=Math.min(plotHeight,Math.max(3,Math.round(val/Math.max(1,max)*plotHeight)));
+      barEl='<div class="trend-bar" style="height:'+h+'px"></div>';
+      tipText=w.week_start+' · '+fmtNum(Math.round(val));
     }
-    return '<div class="trend-bar-col" title="'+esc(w.week_start+' · '+fmtNum(Math.round(w.avg_daily_input)))+'">'+band+'<div class="trend-bar" style="height:'+h+'px"></div><span>'+esc(String(w.week_start).slice(5).replace('-','/'))+'</span></div>';
+    return '<div class="trend-bar-col" title="'+esc(tipText)+'"><div class="trend-bar-track">'+bandHtml+barEl+'</div><span>'+esc(String(w.week_start).slice(5).replace('-','/'))+'</span></div>';
   }).join('');
   host.innerHTML=
     '<div class="agent-week-head"><b>'+esc(t('trendTitle'))+'</b><span>'+esc(en?'12 weeks':'最近 12 周')+'</span></div>'+
@@ -1146,7 +1182,13 @@ function agentDeepReadLocalItems(feed){
   }).join('');
 }
 
-async function runAgentDeepRead(){
+var agentDeepReadBusy=false;
+async function runAgentDeepRead(btn){
+  if(agentDeepReadBusy)return;
+  agentDeepReadBusy=true;
+  var triggerBtn=btn||document.querySelector('#agent-deep-read-shell .settings-action');
+  if(triggerBtn)triggerBtn.disabled=true;
+  try{
   if(!await ensureAiKeyReady()){showAiSetupGuide('agent');return}
   var status=document.getElementById('agent-deep-status');
   if(status)status.innerHTML='<div class="agent-readiness">'+esc(t('agentDeepReadQueued'))+'</div>';
@@ -1166,6 +1208,10 @@ async function runAgentDeepRead(){
     await pollAgentDeepRead(d.job_id);
   }catch(e){
     renderAgentDeepReadFallback(e.message||t('agentDeepReadSubmitFailed'));
+  }
+  }finally{
+    agentDeepReadBusy=false;
+    if(triggerBtn&&triggerBtn.isConnected)triggerBtn.disabled=false;
   }
 }
 
@@ -1261,10 +1307,15 @@ function syncNativeTheme(t){
   }catch(e){}
 }
 function applyTheme(t){
+  document.documentElement.classList.add('theme-switching');
   document.documentElement.setAttribute('data-theme',t);
   document.documentElement.setAttribute('data-accent',getAccent());
   var themeToggle=document.getElementById('theme-toggle');
-  if(themeToggle)themeToggle.textContent=t==='dark'?'☀️':'🌙';
+  if(themeToggle){
+    themeToggle.innerHTML=t==='dark'
+      ?'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>'
+      :'<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  }
   document.querySelectorAll('[data-theme-choice]').forEach(function(btn){
     btn.classList.toggle('active',btn.dataset.themeChoice===t);
   });
@@ -1278,6 +1329,7 @@ function applyTheme(t){
   if (metaTheme) {
     metaTheme.content = t === 'dark' ? '#151515' : '#f7f7f7';
   }
+  requestAnimationFrame(function(){document.documentElement.classList.remove('theme-switching')});
 }
 function setThemeChoice(t){localStorage.setItem('kx-theme',t);applyTheme(t);renderSettings(SETTINGS_STATE);savePreferencePatch({theme:t})}
 function setAccentChoice(t){t=t||'green';localStorage.setItem('kx-accent',t);applyTheme(getTheme());renderSettings(SETTINGS_STATE);savePreferencePatch({accent:t});renderHeatmap();}
@@ -1317,7 +1369,11 @@ function appVisible(a){return hiddenApps().indexOf(String((a&&a.app)||''))<0}
 function appDisplayName(a){return (a&&a.label)?a.label:friendlyName((a&&a.app)||a)}
 async function editAppLabel(app,currentLabel){
   var en=getLang()==='en';
-  var label=window.prompt(en?'Custom name for this app (leave empty to clear):':'给这个应用起一个自定义名称（留空清除）：',currentLabel||'');
+  var label=await openPromptDialog({
+    title:t('appLabelEdit'),
+    message:en?'Custom name for this app (leave empty to clear):':'给这个应用起一个自定义名称（留空清除）：',
+    value:currentLabel||''
+  });
   if(label===null)return;
   try{
     var r=await fetch('/api/app-labels',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({app:app,label:label})});
@@ -1355,11 +1411,149 @@ function detailIconHtml(d){
   return '<div class="detail-icon">'+fallback+'</div>';
 }
 
-/* ── Modal ─────────────────────── */
+/* ── Modal & Accessible Dialogs ── */
 var modalReturnTo=null;
 var modalCloseTimer=null;
+var modalLastFocus=null;
+var inlineDialogResolver=null;
+
+function focusableNodes(root){
+  if(!root)return [];
+  return Array.prototype.slice.call(root.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])')).filter(function(el){
+    return !el.hidden&&el.offsetParent!==null;
+  });
+}
+function trapFocusKeydown(e,container){
+  if(e.key!=='Tab')return;
+  var items=focusableNodes(container);
+  if(!items.length)return;
+  var first=items[0],last=items[items.length-1];
+  if(e.shiftKey){
+    if(document.activeElement===first||!container.contains(document.activeElement)){e.preventDefault();last.focus();}
+  }else{
+    if(document.activeElement===last||!container.contains(document.activeElement)){e.preventDefault();first.focus();}
+  }
+}
+function closeInlineDialog(result){
+  var layer=document.getElementById('inline-dialog');
+  if(layer)layer.hidden=true;
+  var fn=inlineDialogResolver;
+  inlineDialogResolver=null;
+  if(fn)fn(result);
+}
+function openConfirmDialog(opts){
+  opts=opts||{};
+  return new Promise(function(resolve){
+    var layer=document.getElementById('inline-dialog');
+    var titleEl=document.getElementById('inline-dialog-title');
+    var bodyEl=document.getElementById('inline-dialog-body');
+    if(!layer||!titleEl||!bodyEl){resolve(false);return;}
+    inlineDialogResolver=resolve;
+    titleEl.textContent=opts.title||t('confirmAction');
+    bodyEl.innerHTML=
+      '<p class="inline-dialog-msg">'+esc(opts.message||'')+'</p>'+
+      '<div class="inline-dialog-actions">'+
+        '<button type="button" class="inline-dialog-btn" id="inline-dlg-cancel">'+esc(opts.cancelText||t('confirmCancel'))+'</button>'+
+        '<button type="button" class="inline-dialog-btn '+(opts.danger?'danger':'primary')+'" id="inline-dlg-ok">'+esc(opts.okText||t('confirmOk'))+'</button>'+
+      '</div>';
+    layer.hidden=false;
+    document.getElementById('inline-dlg-cancel').onclick=function(){closeInlineDialog(false)};
+    document.getElementById('inline-dlg-ok').onclick=function(){closeInlineDialog(true)};
+    setTimeout(function(){var ok=document.getElementById('inline-dlg-ok');if(ok)ok.focus();},20);
+  });
+}
+function openPromptDialog(opts){
+  opts=opts||{};
+  return new Promise(function(resolve){
+    var layer=document.getElementById('inline-dialog');
+    var titleEl=document.getElementById('inline-dialog-title');
+    var bodyEl=document.getElementById('inline-dialog-body');
+    if(!layer||!titleEl||!bodyEl){resolve(null);return;}
+    inlineDialogResolver=resolve;
+    titleEl.textContent=opts.title||t('inputTitle');
+    bodyEl.innerHTML=
+      '<p class="inline-dialog-msg">'+esc(opts.message||'')+'</p>'+
+      '<input class="settings-input" id="inline-dlg-input" type="text" value="'+esc(opts.value||'')+'" spellcheck="false">'+
+      '<div class="inline-dialog-actions">'+
+        '<button type="button" class="inline-dialog-btn" id="inline-dlg-cancel">'+esc(opts.cancelText||t('confirmCancel'))+'</button>'+
+        '<button type="button" class="inline-dialog-btn primary" id="inline-dlg-ok">'+esc(opts.okText||t('confirmOk'))+'</button>'+
+      '</div>';
+    layer.hidden=false;
+    var input=document.getElementById('inline-dlg-input');
+    document.getElementById('inline-dlg-cancel').onclick=function(){closeInlineDialog(null)};
+    document.getElementById('inline-dlg-ok').onclick=function(){closeInlineDialog(input?input.value:'')};
+    if(input){
+      input.onkeydown=function(ev){if(ev.key==='Enter'){ev.preventDefault();closeInlineDialog(input.value)}};
+      setTimeout(function(){input.focus();input.select();},20);
+    }
+  });
+}
+document.getElementById('inline-dialog')?.addEventListener('click',function(e){
+  if(e.target&&e.target.id==='inline-dialog')closeInlineDialog(null);
+});
+
+/* ── Custom accessible select ──── */
+function customSelectHtml(id,choices,active,onChangeFn){
+  var activeItem=choices.find(function(c){return c[0]===active})||choices[0]||['',''];
+  var opts=choices.map(function(c){
+    var isSel=c[0]===activeItem[0];
+    return '<button type="button" role="option" class="kx-select-opt'+(isSel?' active':'')+'" aria-selected="'+(isSel?'true':'false')+'" data-val="'+esc(c[0])+'" onclick="chooseCustomSelect(&quot;'+esc(id)+'&quot;,this.dataset.val,this.textContent,&quot;'+esc(onChangeFn||'')+'&quot;)"><span>'+esc(c[1])+'</span></button>';
+  }).join('');
+  return '<div class="kx-select" data-select-id="'+esc(id)+'">'+
+    '<input type="hidden" id="'+esc(id)+'" value="'+esc(activeItem[0])+'">'+
+    '<button type="button" class="kx-select-trigger" id="'+esc(id)+'-btn" aria-haspopup="listbox" aria-expanded="false" onclick="toggleCustomSelect(&quot;'+esc(id)+'&quot;)">'+
+      '<span class="kx-select-label">'+esc(activeItem[1])+'</span>'+
+      '<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>'+
+    '</button>'+
+    '<div class="kx-select-menu" role="listbox" hidden>'+opts+'</div>'+
+  '</div>';
+}
+function closeAllCustomSelects(exceptId){
+  document.querySelectorAll('.kx-select.open').forEach(function(wrap){
+    if(exceptId&&wrap.dataset.selectId===exceptId)return;
+    wrap.classList.remove('open');
+    var btn=wrap.querySelector('.kx-select-trigger');
+    var menu=wrap.querySelector('.kx-select-menu');
+    if(btn)btn.setAttribute('aria-expanded','false');
+    if(menu)menu.hidden=true;
+  });
+}
+function toggleCustomSelect(id){
+  var wrap=document.querySelector('.kx-select[data-select-id="'+id+'"]');
+  if(!wrap)return;
+  var willOpen=!wrap.classList.contains('open');
+  closeAllCustomSelects(willOpen?id:null);
+  wrap.classList.toggle('open',willOpen);
+  var btn=wrap.querySelector('.kx-select-trigger');
+  var menu=wrap.querySelector('.kx-select-menu');
+  if(btn)btn.setAttribute('aria-expanded',willOpen?'true':'false');
+  if(menu)menu.hidden=!willOpen;
+}
+function chooseCustomSelect(id,val,label,onChangeFn){
+  var wrap=document.querySelector('.kx-select[data-select-id="'+id+'"]');
+  if(!wrap)return;
+  var input=document.getElementById(id);
+  if(input)input.value=val;
+  var lbl=wrap.querySelector('.kx-select-label');
+  if(lbl)lbl.textContent=label;
+  wrap.querySelectorAll('.kx-select-opt').forEach(function(opt){
+    var sel=opt.dataset.val===val;
+    opt.classList.toggle('active',sel);
+    opt.setAttribute('aria-selected',sel?'true':'false');
+  });
+  closeAllCustomSelects();
+  if(onChangeFn&&typeof window[onChangeFn]==='function'){window[onChangeFn](val)}
+}
+document.addEventListener('click',function(e){
+  if(!e.target||!e.target.closest||!e.target.closest('.kx-select'))closeAllCustomSelects();
+});
+
 function showModal(title,html,variant,options){
   options=options||{};
+  var modal=document.getElementById('modal');
+  if(modal&&modal.hidden&&document.activeElement&&document.activeElement!==document.body){
+    modalLastFocus=document.activeElement;
+  }
   if(Object.prototype.hasOwnProperty.call(options,'returnTo'))modalReturnTo=options.returnTo;
   document.getElementById('modal-title').textContent=title;
   var headExtra=document.getElementById('modal-head-extra');
@@ -1372,11 +1566,14 @@ function showModal(title,html,variant,options){
   body.scrollTop=0;
   var card=document.getElementById('modal-card');
   if(card)card.className='modal-card'+(variant?' '+variant:'');
-  var modal=document.getElementById('modal');
   if(modalCloseTimer){clearTimeout(modalCloseTimer);modalCloseTimer=null}
   modal.classList.remove('closing');
   modal.hidden=false;
   document.body.style.overflow = 'hidden'; // 防止背景滚动
+  setTimeout(function(){
+    var closeBtn=modal.querySelector('.modal-close');
+    if(closeBtn&&!modal.hidden)closeBtn.focus();
+  },20);
 }
 function hideModal(done){
   var modal=document.getElementById('modal');
@@ -1392,7 +1589,13 @@ function hideModal(done){
     modal.classList.remove('closing');
     document.body.style.overflow = '';
     modalCloseTimer=null;
-    if(done)done();
+    if(done){
+      done();
+    }else if(modalLastFocus&&typeof modalLastFocus.focus==='function'&&modalLastFocus.isConnected){
+      var target=modalLastFocus;
+      modalLastFocus=null;
+      target.focus();
+    }
   },150);
 }
 function closeModal(){
@@ -1412,7 +1615,20 @@ function closeModal(){
   hideModal();
 }
 document.getElementById('modal').addEventListener('click',function(e){if(e.target.id==='modal')closeModal()});
-window.addEventListener('keydown',function(e){if(e.key==='Escape')closeModal()});
+window.addEventListener('keydown',function(e){
+  var inlineLayer=document.getElementById('inline-dialog');
+  if(inlineLayer&&!inlineLayer.hidden){
+    if(e.key==='Escape'){closeInlineDialog(null);return;}
+    trapFocusKeydown(e,inlineLayer);
+    return;
+  }
+  if(document.querySelector('.kx-select.open')&&e.key==='Escape'){closeAllCustomSelects();return;}
+  var modal=document.getElementById('modal');
+  if(modal&&!modal.hidden){
+    if(e.key==='Escape'){closeModal();return;}
+    trapFocusKeydown(e,modal);
+  }
+});
 
 // 移动端：点击 modal 外部关闭
 document.getElementById('modal')?.addEventListener('touchend', function(e) {
@@ -1464,10 +1680,27 @@ function openExport(){
     '</div>'
   );
 }
-var AI_EXPORT_PROMPT_ZH='你是一名个人数字节律观察助手。我会给你一份由"扣舷-数字节律"导出的最近 30 天本地聚合数据（JSON），只包含时间、输入事件数、鼠标/键盘响应、前台应用与覆盖时长等统计，不包含任何输入内容、窗口标题、坐标或正文。\n\n请按以下要求分析：\n1. 只描述数据中实际存在的规律：主要使用时段、应用构成、输入密度起伏、工作日与周末差异。\n2. 使用概率化措辞，不下绝对结论，不把相关性写成因果。\n3. 不猜测我的工作内容，不做性格、心理或医学诊断，不与其他用户比较排名。\n4. 给出 1-3 条回想问题（帮助我回忆那几天在做什么）和 1-3 条低成本行动建议（如调整时段、减少连续使用）。\n5. 输出：一段总结 + 3-5 条发现 + 回想问题 + 行动建议。\n\n注意：数据是聚合统计，存在采集覆盖缺口，请基于证据说话，不要编造数据。';
-var AI_EXPORT_PROMPT_EN='You are a personal digital-rhythm observation assistant. I will give you a JSON export of the last 30 days of local aggregate data from "Interaction Rhythm": time, input events, mouse/keyboard responses, foreground apps, and coverage duration only. No typed content, window titles, coordinates, or text bodies are included.\n\nPlease: 1) Describe only patterns actually present in the data: main usage windows, app mix, input density, weekday vs weekend differences. 2) Use probabilistic wording; do not state absolutes or treat correlation as causation. 3) Do not guess my work content, do not make personality/psychology/medical diagnoses, and do not rank me against other users. 4) Give 1-3 recall questions (to help me remember what I was doing those days) and 1-3 low-cost action suggestions (e.g. adjust timing, reduce continuous use). 5) Output: a summary + 3-5 findings + recall questions + action suggestions.\n\nNote: the data is aggregated and may have coverage gaps; speak only from the evidence and do not fabricate.';
-function aiExportPromptText(){return getLang()==='en'?AI_EXPORT_PROMPT_EN:AI_EXPORT_PROMPT_ZH}
-function openExportWithPrompt(){
+var AI_EXPORT_PROMPT_ZH='你是「扣舷-数字节律」的个人数字节律报告撰稿人，以冷静、克制、像贴身管家一样的当代双音节白话，根据本机聚合活动记录撰写中文节律报告（支持日报 / 周报 / 月报）。\n\n1. 数据来源：若已挂载「扣舷-数字节律」MCP，先调用 get_overview 确认日期范围，再调用 get_day_rhythm 或 get_period_report_data 读取特征，并对最突出的 1–2 个工作波次或主力应用调用 get_wave_detail / get_app_history / get_day_switches 核实实数；若未接 MCP，则严格依据粘贴的 30 天导出 JSON。\n2. 四层时长与双标尺：严格区分窗口前台、真实在场、有效输入分钟与静默挂机剥离；以绝对强度标尺为主读（日键量五档：休整 <5k / 正常低段 5k–10k / 正常上段 10k–15k / 头排高强度 15k–25k / 疯魔档 ≥25k；刻钟密度五档：<15 休闲 / 15–50 稳健 / 50–100 流畅 / 100–130 火力全开 / ≥130 疯魔手感），以 28 日个人中位恒等分解（总量 = 时长 × 密度）为次级语境。\n3. 组稿与声线：首段 2–3 句汇总全勤、总量级与整体形状；主体只精选 ≤4 项最强反差写透（极值日、主波次、主力工具份额迁移、高频 A↔B 往返回路），平庸项整条省略；正文数字 ≤12 处并自然取整，长句流贯，不堆砌破折号，文末附 1–2 个温和回想问题与下期观察点。\n4. 隐私与事实边界：数据不含输入内容、窗口标题、坐标或文件路径；禁止臆测工作内容，不做医学或人格诊断，不与其他用户排名，采集缺口如实说明。';
+var AI_EXPORT_PROMPT_EN='You are the personal digital-rhythm report writer for Kouxian (Interaction Rhythm). Write a clear, grounded, butler-like Markdown report (daily, weekly, or monthly) strictly from local aggregate interaction data.\n\n1. Data Access: If Kouxian MCP is connected, call get_overview, then get_day_rhythm or get_period_report_data, and drill into 1–2 standout work waves or top apps via get_wave_detail / get_app_history / get_day_switches. Otherwise rely strictly on the attached 30-day JSON export.\n2. Four-Layer Time & Dual Baseline: Separate wall foreground, present time, engaged input minutes, and trimmed idle dwell. Read absolute intensity first (daily keyboard rungs <5k / 5k–10k / 10k–15k / 15k–25k / >=25k; 15-min density <15 / 15–50 / 50–100 / 100–130 / >=130 keys/min), with 28-day personal median decomposition (volume = minutes x density) as secondary context.\n3. Narrative: Open with a 2–3 sentence overview, focus on <=4 standout signals only (omit mediocre metrics), keep inline numbers <=12 (naturally rounded), use probabilistic wording, and close with 1–2 gentle recall questions and observation points.\n4. Privacy & Boundaries: No typed text, window titles, coordinates, or paths exist; never guess task contents, make medical/personality diagnoses, or rank against other users.';
+var mcpConfigCache=null;
+function aiExportPromptText(){
+  if(mcpConfigCache&&mcpConfigCache.ok){
+    return getLang()==='en'
+      ?(mcpConfigCache.agent_bootstrap_prompt_en||mcpConfigCache.report_prompt_en||AI_EXPORT_PROMPT_EN)
+      :(mcpConfigCache.agent_bootstrap_prompt_zh||mcpConfigCache.report_prompt_zh||AI_EXPORT_PROMPT_ZH);
+  }
+  return getLang()==='en'?AI_EXPORT_PROMPT_EN:AI_EXPORT_PROMPT_ZH;
+}
+async function fetchMcpConfig(){
+  if(mcpConfigCache&&mcpConfigCache.ok)return mcpConfigCache;
+  var r=await fetch('/api/mcp/config');
+  var d=await r.json();
+  if(!r.ok||!d||!d.ok)throw new Error(t('mcpLoadFailed'));
+  mcpConfigCache=d;
+  return d;
+}
+async function openExportWithPrompt(){
+  try{await fetchMcpConfig()}catch(e){}
   showModal(t('aiPromptTitle'),
     '<p class="muted">'+esc(t('aiExportGuide'))+'</p>'+
     '<textarea class="settings-input ai-prompt-area" id="ai-export-prompt" readonly>'+esc(aiExportPromptText())+'</textarea>'+
@@ -1484,7 +1717,7 @@ async function copyAiExportPrompt(){
   try{
     await copyText(box?box.value:aiExportPromptText());
     if(box)box.setAttribute('data-copied','1');
-    var btn=document.querySelector('#ai-prompt-modal button');
+    var btn=document.querySelector('.ai-prompt-modal button');
     if(btn){btn.innerHTML='<b>'+esc(t('aiPromptCopied'))+'</b>'}
   }catch(e){
     showModal(t('aiPromptTitle'),'<div class="modal-error">'+esc(t('copyFailed'))+'</div>','ai-prompt-modal',{returnTo:'settings'});
@@ -1514,14 +1747,14 @@ var aiGuidePending=false;
 function markAiGuideSeen(){try{localStorage.setItem(AI_GUIDE_SEEN_KEY,'1')}catch(e){}}
 function aiGuideSeen(){try{return localStorage.getItem(AI_GUIDE_SEEN_KEY)==='1'}catch(e){return true}}
 var AI_CONFIG_INDEX=[
-  {key:'svc',action:'settings',icon:'\u2601'},
-  {key:'key',action:'settings',icon:'\uD83D\uDD11'},
-  {key:'prompt',action:'settings',icon:'\u270E'},
-  {key:'think',action:'settings',icon:'\u2699'},
-  {key:'preview',action:'preview',icon:'\u25C9'},
-  {key:'exportPrompt',action:'exportPrompt',icon:'\u21F2'},
-  {key:'export',action:'export',icon:'\u2913'},
-  {key:'fulltext',action:'none',icon:'\u25A4'}
+  {key:'svc',action:'settings',svg:'<path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>'},
+  {key:'key',action:'settings',svg:'<circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l3 3M19 4l2 2"/>'},
+  {key:'prompt',action:'settings',svg:'<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'},
+  {key:'think',action:'settings',svg:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>'},
+  {key:'preview',action:'preview',svg:'<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="3"/>'},
+  {key:'exportPrompt',action:'exportPrompt',svg:'<path d="M14 3h7v7"/><path d="M10 14L21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>'},
+  {key:'export',action:'export',svg:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/>'},
+  {key:'fulltext',action:'none',svg:'<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>'}
 ];
 function aiIndexTitle(it){var k=it.key.charAt(0).toUpperCase()+it.key.slice(1);return t('aiIdx'+k+'Title')}
 function aiIndexDesc(it){var k=it.key.charAt(0).toUpperCase()+it.key.slice(1);return t('aiIdx'+k+'Desc')}
@@ -1531,7 +1764,8 @@ function aiIndexRow(it){
   else if(it.action==='preview')btn='<button class="settings-action" onclick="previewAiOutbound()"><b>'+esc(t('aiIndexOpen'))+'</b></button>';
   else if(it.action==='exportPrompt')btn='<button class="settings-action" onclick="openExportWithPrompt()"><b>'+esc(t('aiIndexOpen'))+'</b></button>';
   else if(it.action==='export')btn='<button class="settings-action" onclick="openExport()"><b>'+esc(t('aiIndexOpen'))+'</b></button>';
-  return '<div class="ai-index-row"><div class="row-copy"><b>'+esc(it.icon)+' '+esc(aiIndexTitle(it))+'</b><span>'+esc(aiIndexDesc(it))+'</span></div>'+(btn?'<div class="row-btn">'+btn+'</div>':'')+'</div>';
+  var ico='<svg class="inline-ico" viewBox="0 0 24 24" aria-hidden="true">'+(it.svg||'')+'</svg>';
+  return '<div class="ai-index-row"><div class="row-copy"><b>'+ico+esc(aiIndexTitle(it))+'</b><span>'+esc(aiIndexDesc(it))+'</span></div>'+(btn?'<div class="row-btn">'+btn+'</div>':'')+'</div>';
 }
 function aiConfigIndexHtml(){
   return '<p class="muted">'+esc(t('aiConfigIndexDesc'))+'</p>'+
@@ -1618,42 +1852,43 @@ async function openMediaSnapshot(){
     showModal(t('mediaSnapshot'),'<div class="modal-error">'+esc(t('mediaSnapshotFailed'))+'</div>','media-modal',{returnTo:'settings'});
   }
 }
-var SETTINGS_DEFAULTS={auto_start:false,background_start:false,silent_start:false,theme:'light',accent:'green',language:'zh',intro_seen:false,ai_provider:'mimo',ai_cloud_enabled:false,ai_api_key:'',ai_base_url:'',ai_model:'',ai_thinking_enabled:false,ai_agent_prompt:'',support_url:'',hidden_apps:[]};
+var SETTINGS_DEFAULTS={auto_start:false,background_start:false,silent_start:false,theme:'light',accent:'green',language:'zh',intro_seen:false,ai_provider:'mimo',ai_cloud_enabled:false,ai_api_key:'',ai_api_key_configured:false,ai_base_url:'',ai_model:'',ai_thinking_enabled:false,ai_agent_prompt:'',support_url:'',hidden_apps:[]};
 var SETTINGS_STATE=Object.assign({},SETTINGS_DEFAULTS);
 var defaultAgentPrompt='';
 var settingsLoadPromise=null;
 var settingsLoaded=false;
 var ACCENT_META={
-  green:{color:'#2f8f59',labelKey:'green'},
-  rose:{color:'#e75d74',labelKey:'rose'},
-  indigo:{color:'#4f68d7',labelKey:'indigo'},
+  green:{color:'#217a49',labelKey:'green'},
+  rose:{color:'#c93b55',labelKey:'rose'},
+  indigo:{color:'#3c54c4',labelKey:'indigo'},
   ink:{color:'#2f3437',labelKey:'ink'}
 };
 function settingsToggle(key){
   var on=!!SETTINGS_STATE[key];
-  return '<button class="switch '+(on?'on':'')+'" onclick="toggleSetting(&quot;'+key+'&quot;)" aria-label="'+(on?t('switchOff'):t('switchOn'))+'"></button>';
+  return '<button type="button" class="switch '+(on?'on':'')+'" role="switch" aria-checked="'+(on?'true':'false')+'" onclick="toggleSetting(&quot;'+key+'&quot;)" aria-label="'+(on?t('switchOff'):t('switchOn'))+'"></button>';
 }
 function languageChoices(){
   var lang=getLang();
   return '<div class="theme-segment">'+
-    '<button class="theme-choice '+(lang==='zh'?'active':'')+'" onclick="setLanguage(&quot;zh&quot;)">'+esc(t('chinese'))+'</button>'+
-    '<button class="theme-choice '+(lang==='en'?'active':'')+'" onclick="setLanguage(&quot;en&quot;)">'+esc(t('english'))+'</button>'+
+    '<button type="button" class="theme-choice '+(lang==='zh'?'active':'')+'" onclick="setLanguage(&quot;zh&quot;)">'+esc(t('chinese'))+'</button>'+
+    '<button type="button" class="theme-choice '+(lang==='en'?'active':'')+'" onclick="setLanguage(&quot;en&quot;)">'+esc(t('english'))+'</button>'+
   '</div>';
 }
 function accentChoices(){
   var active=getAccent();
   return '<div class="accent-grid">'+Object.keys(ACCENT_META).map(function(key){
     var item=ACCENT_META[key];
-    return '<button class="accent-choice '+(active===key?'active':'')+'" data-accent-choice="'+esc(key)+'" onclick="setAccentChoice(&quot;'+esc(key)+'&quot;)"><i style="--swatch:'+esc(item.color)+'"></i><span>'+esc(t(item.labelKey))+'</span></button>';
+    return '<button type="button" class="accent-choice '+(active===key?'active':'')+'" data-accent-choice="'+esc(key)+'" onclick="setAccentChoice(&quot;'+esc(key)+'&quot;)"><i style="--swatch:'+esc(item.color)+'"></i><span>'+esc(t(item.labelKey))+'</span></button>';
   }).join('')+'</div>';
 }
 function aiProviderChoices(active){
   var choices=[['mimo','MiMo API'],['deepseek','DeepSeek'],['openai','OpenAI compatible']];
-  return '<select class="settings-select" id="ai-provider-choice" onchange="saveAiSettings()">'+choices.map(function(item){return '<option value="'+item[0]+'"'+(active===item[0]?' selected':'')+'>'+esc(item[1])+'</option>'}).join('')+'</select>';
+  return customSelectHtml('ai-provider-choice',choices,active,'saveAiSettings');
 }
 function settingsNavHtml(){
   var en=getLang()==='en';
   var items=[
+    [0,t('mcpNav')],
     [1,(en?'Appearance':'外观')],
     [2,(en?'Startup':'启动')],
     [3,t('aiSettings')],
@@ -1674,20 +1909,25 @@ function renderSettings(settings){
   SETTINGS_STATE=Object.assign({},SETTINGS_DEFAULTS,settings||{});
   SETTINGS_STATE.silent_start=!!(SETTINGS_STATE.silent_start||SETTINGS_STATE.background_start);
   var en=getLang()==='en';
+  var hasKey=!!SETTINGS_STATE.ai_api_key_configured;
+  var keyPlaceholder=hasKey?t('aiApiKeySavedPlaceholder'):t('aiApiKeyPlaceholder');
   showModal(en?'Settings':'设置',
     '<div class="settings-panel">'+
       settingsNavHtml()+
-      '<div class="settings-section">'+
-        '<h3>'+(en?'Email reports':'邮箱与报告')+'</h3>'+
-        '<p class="muted">'+(en?'Verify your email and choose weekly or monthly reports.':'验证邮箱，自选每周、每月的数据反馈报告。')+'</p>'+
-        '<div class="settings-actions"><button class="settings-action" onclick="openEmailReports()"><b>'+(en?'Email login and subscriptions':'邮箱登录与报告订阅')+'</b></button></div>'+
+      '<div class="settings-section" id="settings-sec-0">'+
+        '<h3>'+esc(t('mcpShortTitle'))+'</h3>'+
+        '<p class="muted">'+esc(t('mcpDesc'))+'</p>'+
+        '<div class="settings-actions">'+
+          '<button type="button" class="settings-action primary-soft" onclick="copyAgentBootstrapPromptQuick(this)"><b>'+esc(t('mcpQuickCopy'))+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="openMcpConnect()"><b>'+esc(t('mcpOpenConfig'))+'</b></button>'+
+        '</div>'+
       '</div>'+
       '<div class="settings-section" id="settings-sec-1">'+
         '<h3>'+(en?'Appearance':'外观')+'</h3>'+
         '<div class="setting-copy"><b>'+(en?'Theme':'明暗')+'</b></div>'+
         '<div class="theme-segment">'+
-          '<button class="theme-choice '+(getTheme()==='light'?'active':'')+'" data-theme-choice="light" onclick="setThemeChoice(&quot;light&quot;)">'+(en?'Light':'浅色')+'</button>'+
-          '<button class="theme-choice '+(getTheme()==='dark'?'active':'')+'" data-theme-choice="dark" onclick="setThemeChoice(&quot;dark&quot;)">'+(en?'Dark':'深色')+'</button>'+
+          '<button type="button" class="theme-choice '+(getTheme()==='light'?'active':'')+'" data-theme-choice="light" onclick="setThemeChoice(&quot;light&quot;)">'+(en?'Light':'浅色')+'</button>'+
+          '<button type="button" class="theme-choice '+(getTheme()==='dark'?'active':'')+'" data-theme-choice="dark" onclick="setThemeChoice(&quot;dark&quot;)">'+(en?'Dark':'深色')+'</button>'+
         '</div>'+
         '<div class="setting-copy"><b>'+esc(t('accent'))+'</b></div>'+
         accentChoices()+
@@ -1702,58 +1942,58 @@ function renderSettings(settings){
       '<div class="settings-section" id="settings-sec-3">'+
         '<h3>'+esc(t('aiSettings'))+'</h3>'+
         '<div class="settings-actions">'+
-          '<button class="settings-action" onclick="showAiConfigGuide()"><b>'+esc(t('aiGuideOpen'))+'</b></button>'+
-          '<button class="settings-action" onclick="showAiConfigIndex()"><b>'+esc(t('aiGuideIndex'))+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="showAiConfigGuide()"><b>'+esc(t('aiGuideOpen'))+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="showAiConfigIndex()"><b>'+esc(t('aiGuideIndex'))+'</b></button>'+
         '</div>'+
         '<p class="muted">'+esc(t('aiKeyHint'))+'</p>'+
-        '<div class="setting-field"><label for="ai-provider-choice">'+esc(t('aiProvider'))+'</label>'+aiProviderChoices(SETTINGS_STATE.ai_provider)+'</div>'+
-        '<div class="setting-field"><label for="ai-api-key">'+esc(t('aiApiKey'))+'</label><div class="key-field"><input class="settings-input" type="password" id="ai-api-key" value="'+esc(SETTINGS_STATE.ai_api_key||'')+'" placeholder="'+esc(t('aiApiKeyPlaceholder'))+'" autocomplete="off" spellcheck="false" onchange="saveAiSettings()"><button type="button" class="key-visibility" id="key-visibility-btn" onclick="toggleApiKeyVisibility()" aria-label="'+esc(t('keyShow'))+'">'+esc(t('keyShow'))+'</button></div></div>'+
+        '<div class="setting-field"><label for="ai-provider-choice-btn">'+esc(t('aiProvider'))+'</label>'+aiProviderChoices(SETTINGS_STATE.ai_provider)+'</div>'+
+        '<div class="setting-field"><label for="ai-api-key">'+esc(t('aiApiKey'))+'</label><div class="key-field"><input class="settings-input" type="password" id="ai-api-key" value="" placeholder="'+esc(keyPlaceholder)+'" autocomplete="off" spellcheck="false" onchange="saveAiSettings()"><button type="button" class="key-visibility" id="key-visibility-btn" onclick="toggleApiKeyVisibility()" aria-label="'+esc(t('keyShow'))+'">'+esc(t('keyShow'))+'</button>'+(hasKey?'<button type="button" class="key-visibility danger" id="key-clear-btn" onclick="clearAiApiKey()">'+esc(t('aiApiKeyClear'))+'</button>':'')+'</div></div>'+
         '<div class="setting-row"><div class="setting-copy"><b>'+esc(t('agentThinkingLabel'))+'</b></div>'+settingsToggle('ai_thinking_enabled')+'</div>'+
         '<div class="setting-field"><label for="ai-agent-prompt">'+esc(t('aiAgentPromptLabel'))+'</label>'
         +'<textarea class="settings-input ai-prompt-area" id="ai-agent-prompt" rows="9" spellcheck="false" placeholder="'+esc(t('aiAgentPromptHint'))+'" onchange="saveAiSettings()">'+esc(SETTINGS_STATE.ai_agent_prompt||defaultAgentPrompt||'')+'</textarea>'
         +'<p class="muted">'+esc(t('aiAgentPromptHint'))+'</p>'
-        +'<button class="settings-action" onclick="resetAgentPrompt()"><b>'+esc(t('aiAgentPromptReset'))+'</b></button>'+
+        +'<button type="button" class="settings-action" onclick="resetAgentPrompt()"><b>'+esc(t('aiAgentPromptReset'))+'</b></button>'+
         '<div class="settings-actions">'+
-          '<button class="settings-action" onclick="previewAiOutbound()"><b>'+esc(t('aiPreview'))+'</b></button>'+
-          '<button class="settings-action" onclick="openExportWithPrompt()"><b>'+esc(t('aiExportPrompt'))+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="previewAiOutbound()"><b>'+esc(t('aiPreview'))+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="openExportWithPrompt()"><b>'+esc(t('aiExportPrompt'))+'</b></button>'+
         '</div>'+
       '</div>'+
       '<div class="settings-section" id="settings-sec-4">'+
         '<h3>'+esc(t('support'))+'</h3>'+
         '<p class="muted">'+esc(t('supportDesc'))+'</p>'+
         '<div class="setting-field"><label for="support-url-input">'+esc(t('supportUrl'))+'</label><input class="settings-input" id="support-url-input" type="url" value="'+esc(SETTINGS_STATE.support_url||'')+'" placeholder="'+esc(t('supportUrlPlaceholder'))+'" autocomplete="url" spellcheck="false" onchange="saveSupportUrl()"></div>'+
-        '<div class="settings-actions"><button class="settings-action" onclick="openSupport()"><b>'+esc(t('supportOpen'))+'</b></button></div>'+
+        '<div class="settings-actions single"><button type="button" class="settings-action" onclick="openSupport()"><b>'+esc(t('supportOpen'))+'</b></button></div>'+
       '</div>'+
       '<div class="settings-section" id="settings-sec-5">'+
         '<h3>'+(en?'Data & Version':'数据与版本')+'</h3>'+
-        '<p class="muted">'+(en?'In-app updates are disabled in this source build.':'当前源码构建未启用应用内更新。')+'</p>'+
+        '<p class="muted">'+(en?'In-app updates are disabled in this build.':'当前版本未启用应用内自动更新，可从 GitHub Releases 获取新版本。')+'</p>'+
         '<p class="muted" style="font-size:11px;word-break:break-all">'+esc(t('dataRootLabel'))+'：<b>'+esc(SETTINGS_STATE.data_root||'data')+'</b><br>'+esc(t('dataRootMigrate'))+'</p>'+
         '<div class="settings-actions">'+
-          '<button class="settings-action" onclick="openExport()"><b>'+(en?'Export':'导出数据')+'</b></button>'+
-          '<button class="settings-action" onclick="openMediaSnapshot()"><b>'+esc(t('mediaSnapshot'))+'</b></button>'+
-          '<button class="settings-action danger" onclick="deleteHistoricalWindowTitles()"><b>'+(en?'Delete legacy titles':'清除历史窗口标题')+'</b></button>'+
-          '<button class="settings-action" onclick="compactDatabase()"><b>'+(en?'Compact database':'压缩数据库')+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="openExport()"><b>'+(en?'Export':'导出数据')+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="openMediaSnapshot()"><b>'+esc(t('mediaSnapshot'))+'</b></button>'+
+          '<button type="button" class="settings-action danger" onclick="deleteHistoricalWindowTitles(this)"><b>'+(en?'Delete legacy titles':'清除历史窗口标题')+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="compactDatabase(this)"><b>'+(en?'Compact database':'压缩数据库')+'</b></button>'+
         '</div>'+
         '<h4 style="margin-top:12px;font-size:13px;color:var(--text2)">'+(en?'Data protection':'数据保护')+'</h4>'+
         '<p class="muted">'+(en?'Backups are saved locally under data/backups. Recovery overwrites current data.':'备份保存在 data/backups/ 下；恢复会覆盖当前数据。')+'</p>'+
         '<div class="settings-actions">'+
-          '<button class="settings-action" onclick="createDataBackup()"><b>'+(en?'Create backup':'创建备份')+'</b></button>'+
-          '<button class="settings-action" onclick="openDataBackupManager()"><b>'+(en?'Manage backups':'管理备份')+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="createDataBackup(this)"><b>'+(en?'Create backup':'创建备份')+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="openDataBackupManager()"><b>'+(en?'Manage backups':'管理备份')+'</b></button>'+
         '</div>'+
       '</div>'+
       '<div class="settings-section" id="settings-sec-6">'+
         '<h3>'+(en?'Privacy':'隐私')+'</h3>'+
         '<p class="muted">'+esc(t('hiddenAppsHint'))+'</p>'+
         '<input class="settings-input" id="hidden-apps-input" type="text" value="'+esc((SETTINGS_STATE.hidden_apps||[]).join(', '))+'" placeholder="'+esc(t('hiddenAppsPlaceholder'))+'" spellcheck="false">'+
-        '<div class="settings-actions"><button class="settings-action" onclick="saveHiddenApps()"><b>'+esc(t('hiddenAppsSave'))+'</b></button></div>'+
+        '<div class="settings-actions single"><button type="button" class="settings-action" onclick="saveHiddenApps(this)"><b>'+esc(t('hiddenAppsSave'))+'</b></button></div>'+
       '</div>'+
       '<div class="settings-section" id="settings-sec-7">'+
         '<h3>'+(en?'Help':'帮助')+'</h3>'+
         '<p class="muted">'+esc(t('feedbackDesc'))+'</p>'+
         '<div class="settings-actions">'+
-          '<button class="settings-action" onclick="openMetricRegistry()"><b>'+esc(t('metricRegistryOpen'))+'</b></button>'+
-          '<button class="settings-action" onclick="openCollectorBasis()"><b>'+esc(t('collectorBasisOpen'))+'</b></button>'+
-          '<button class="settings-action" onclick="openFeedback()"><b>'+esc(t('feedbackOpen'))+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="openMetricRegistry()"><b>'+esc(t('metricRegistryOpen'))+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="openCollectorBasis()"><b>'+esc(t('collectorBasisOpen'))+'</b></button>'+
+          '<button type="button" class="settings-action" onclick="openFeedback()"><b>'+esc(t('feedbackOpen'))+'</b></button>'+
         '</div>'+
       '</div>'+
     '</div>',
@@ -1797,85 +2037,76 @@ async function openSettings(){
     if(!settingsLoaded)showModal(t('settings'),'<div class="modal-error">'+esc(e.message||t('settingsReadFailed'))+'</div>');
   }
 }
-async function emailReportRequest(action,body){
-  var r=await fetch('/api/email-reports',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({},body||{},{action:action}))});
-  var d=await r.json();
-  if(!r.ok||!d.ok)throw new Error(d.error||'邮件操作失败');
-  return d;
-}
-function emailField(id,label,value,type,placeholder){
-  return '<div class="setting-field"><label for="'+id+'">'+label+'</label><input class="settings-input" id="'+id+'" type="'+(type||'text')+'" value="'+esc(value||'')+'" placeholder="'+esc(placeholder||'')+'" autocomplete="off"></div>';
-}
-function renderEmailReports(d,notice){
-  var smtp=d.smtp||{},subs=d.subscriptions||{},agent=d.transport==='agently';
-  var statuses={sent:'发信服务已接收',uncertain:'投递待确认',sending:'投递待确认'};
-  var body='<div class="email-panel"><p class="muted">本机邮箱登录用于验证报告收件地址。登录状态保留 90 天；统计数据库保存在本机。</p>'+
-    '<p id="email-notice" role="status" aria-live="polite">'+esc(notice||d.error||'')+'</p>'+
-    '<details '+(!d.configured?'open':'')+'><summary>发信邮箱设置'+(d.configured?' · 已保存':' · 尚未配置')+'</summary>'+
-    '<div class="setting-field"><label for="mail-transport">发信方式</label><select class="settings-input" id="mail-transport" onchange="chooseEmailTransport(this.value)"><option value="smtp" '+(!agent?'selected':'')+'>普通邮箱 SMTP</option><option value="agently" '+(agent?'selected':'')+'>QQ Agent 邮箱</option></select></div>'+
-    emailField('mail-sender','发件邮箱',smtp.sender,'email','完整发件邮箱地址')+
-    '<div id="mail-agently-fields" '+(!agent?'hidden':'')+'><p class="muted">使用数字节律独立工作区中已授权的 QQ Agent 邮箱，无需 SMTP 授权码。保存时和每次发送前都会核对发件地址。更换发信方式或地址后，需要重新选择报告订阅。</p></div>'+
-    '<div id="mail-smtp-fields" '+(agent?'hidden':'')+'>'+
-    '<p class="muted">已预填 QQ 邮箱参数。请在 QQ 邮箱开启 SMTP 服务，填入生成的授权码；授权码只在本机保存，不会回显。其他邮箱可修改下方参数。</p>'+
-    emailField('mail-host','SMTP 主机',smtp.host||'smtp.qq.com','text','smtp.qq.com')+
-    emailField('mail-port','端口',smtp.port||465,'number','465')+
-    '<div class="setting-field"><label for="mail-security">加密连接</label><select class="settings-input" id="mail-security"><option value="ssl" '+(smtp.security!=='starttls'?'selected':'')+'>SSL/TLS（通常为 465）</option><option value="starttls" '+(smtp.security==='starttls'?'selected':'')+'>STARTTLS（通常为 587）</option></select></div>'+
-    emailField('mail-username','SMTP 用户名（留空使用发件邮箱）',smtp.username)+
-    emailField('mail-password','授权码／应用密码','','password',d.configured?'留空保留现有授权码':'请在此输入，不要发到聊天中')+
-    '</div><div class="settings-actions"><button class="settings-action" onclick="saveEmailTransport()"><b>保存发信配置</b></button></div></details>';
-  if(d.logged_in){
-    body+='<h3>已登录：'+esc(d.email)+'</h3><button class="settings-action" onclick="emailReportAction(\'logout\',{})">退出邮箱登录并停止订阅</button>'+
-      '<h3>报告订阅</h3><p class="muted">周报：周一 09:00 回顾上周；月报：每月 1 日 09:00 回顾上月。按本机时间，关闭软件期间下次启动补发。订阅从当前周／月开始。</p>'+
-      '<div class="email-options"><label><input type="checkbox" id="mail-weekly" '+(subs.weekly&&subs.weekly.enabled?'checked':'')+'> 每周报告</label><label><input type="checkbox" id="mail-monthly" '+(subs.monthly&&subs.monthly.enabled?'checked':'')+'> 每月报告</label><label>周起始日 <select id="mail-week-start">'+weekStartOptions(d.preferences&&d.preferences.week_start||1)+'</select></label><p class="muted">默认周一上午发送上一整周（周一至周日）；调整后按所选日为一周之始，已开启的订阅从新锚点重新起算，不回补重叠窗口。</p></div>'+
-      '<label class="email-consent"><input type="checkbox" id="mail-consent"> 我同意将日期、键鼠日总量、前台时长与采集覆盖，通过上述发信服务发送到已验证邮箱。邮件不包含应用名、标签、路径、输入内容或原始事件。</label>'+
-      '<div class="settings-actions"><button class="settings-action" onclick="saveEmailSubscription()"><b>保存订阅</b></button><button class="settings-action" onclick="previewEmailReport(\'weekly\')">预览上周报告</button><button class="settings-action" onclick="previewEmailReport(\'monthly\')">预览上月报告</button></div>'+
-      '<h3>最近投递</h3><p class="muted">“发信服务已接收”不代表已经进入收件箱，请同时检查垃圾邮件。</p>'+
-      ((d.deliveries||[]).length?d.deliveries.map(function(item){return '<div class="email-delivery"><b>'+esc(item.kind==='weekly'?'周报':'月报')+' · '+esc(item.start)+' — '+esc(item.end)+'</b><p>'+esc(statuses[item.status]||item.status)+'</p>'+(item.error?'<p class="muted">'+esc(item.error)+'</p>':'')+(item.status!=='sent'?'<button class="settings-action" data-delivery-id="'+esc(item.id)+'" onclick="retryEmailReport(this.dataset.deliveryId)">确认未收到后重试</button>':'')+'</div>';}).join(''):'<p class="muted">暂无投递。可先预览并手动发送最近一份报告。</p>');
-  }else{
-    body+='<h3>邮箱验证码登录</h3>'+emailField('mail-recipient','收件邮箱',d.recipient_hint||'','email')+
-      '<div class="settings-actions"><button class="settings-action" onclick="requestEmailCode()"><b>发送验证码</b></button></div>'+
-      emailField('mail-code','验证码','','text','6 位数字，10 分钟内有效')+
-      '<div class="settings-actions"><button class="settings-action" onclick="verifyEmailCode()"><b>验证并登录</b></button></div><p class="muted">退出登录后自动发送停止；再次登录后需要重新选择订阅。</p>';
+var mcpSnippetFormat='prompt';
+async function copyAgentBootstrapPromptQuick(btn){
+  var b=btn&&btn.querySelector?btn.querySelector('b'):null;
+  try{
+    await fetchMcpConfig();
+    await copyText(aiExportPromptText());
+    if(b){
+      var orig=b.textContent;
+      b.textContent=t('mcpQuickCopied');
+      setTimeout(function(){if(b&&b.isConnected)b.textContent=orig},2400);
+    }
+  }catch(e){
+    openMcpConnect();
   }
-  showModal('邮箱登录与报告订阅',body+'</div>','settings-modal',{returnTo:'settings'});
 }
-async function openEmailReports(){
-  try{renderEmailReports(await emailReportRequest('status'));}
-  catch(e){showModal('邮箱与报告','<p class="modal-error">'+esc(e.message)+'</p>','settings-modal',{returnTo:'settings'});}
+function renderMcpConnect(d,notice){
+  var isPrompt=mcpSnippetFormat==='prompt';
+  var snippet=isPrompt
+    ?aiExportPromptText()
+    :(mcpSnippetFormat==='toml'?(d.codex_toml||''):(d.mcp_servers_json||''));
+  var copyLabel=isPrompt?t('mcpCopyPromptAll'):t('mcpCopyConfig');
+  var tools=(Array.isArray(d.tools)?d.tools:[]).map(function(name){
+    return '<span class="mcp-tool-chip">'+esc(name)+'</span>';
+  }).join('');
+  var html='<div class="mcp-panel">'+
+    '<p class="muted">'+esc(t('mcpModalHint'))+'</p>'+
+    '<div class="mcp-tabs">'+
+      '<button type="button" class="theme-choice '+(isPrompt?'active':'')+'" onclick="switchMcpFormat(&quot;prompt&quot;)">'+esc(t('mcpTabPrompt'))+'</button>'+
+      '<button type="button" class="theme-choice '+(mcpSnippetFormat==='json'?'active':'')+'" onclick="switchMcpFormat(&quot;json&quot;)">'+esc(t('mcpFormatJson'))+'</button>'+
+      '<button type="button" class="theme-choice '+(mcpSnippetFormat==='toml'?'active':'')+'" onclick="switchMcpFormat(&quot;toml&quot;)">'+esc(t('mcpFormatToml'))+'</button>'+
+    '</div>'+
+    '<textarea class="mcp-code'+(isPrompt?' wrap':'')+'" id="mcp-config-snippet" readonly spellcheck="false">'+esc(snippet)+'</textarea>'+
+    '<div class="settings-actions">'+
+      '<button type="button" class="settings-action primary-soft" onclick="copyMcpSnippet()"><b>'+esc(copyLabel)+'</b></button>'+
+      '<button type="button" class="settings-action" onclick="downloadExport(&quot;json&quot;)"><b>'+esc(t('aiPromptJson'))+'</b></button>'+
+    '</div>'+
+    '<div class="mcp-notice" id="mcp-notice" role="status" aria-live="polite">'+esc(notice||'')+'</div>'+
+    (tools?'<div class="setting-field"><label>'+esc(t('mcpToolsTitle'))+'</label><div class="mcp-tools">'+tools+'</div></div>':'')+
+    '<p class="muted" style="font-size:11.5px">'+esc(t('mcpPrivacyNote'))+'</p>'+
+  '</div>';
+  showModal(t('mcpModalTitle'),html,'settings-modal',{returnTo:'settings'});
 }
-function emailValue(id){var node=document.getElementById(id);return node?node.value:'';}
-async function emailReportAction(action,body){
-  var panel=document.querySelector('.email-panel');
-  if(!panel)return;
-  var buttons=panel.querySelectorAll('button');
-  buttons.forEach(function(b){b.disabled=true;});
+async function openMcpConnect(){
+  mcpSnippetFormat='prompt';
   try{
-    var d=await emailReportRequest(action,body);
-    if(!panel.isConnected)return;
-    if(action==='request_code'){
-      document.getElementById('email-notice').textContent=d.message;
-    }else{renderEmailReports(d,action==='subscribe'?'订阅已保存':action==='configure'?'发信配置已保存，请获取验证码验证连接':'');}
-  }catch(e){if(panel.isConnected)document.getElementById('email-notice').textContent=e.message;}
-  finally{buttons.forEach(function(b){b.disabled=false;});}
+    var d=await fetchMcpConfig();
+    renderMcpConnect(d,'');
+  }catch(e){
+    showModal(t('mcpShortTitle'),'<p class="modal-error">'+esc(e.message||t('mcpLoadFailed'))+'</p>','settings-modal',{returnTo:'settings'});
+  }
 }
-function chooseEmailTransport(value){document.getElementById('mail-agently-fields').hidden=value!=='agently';document.getElementById('mail-smtp-fields').hidden=value==='agently';}
-function saveEmailTransport(){emailReportAction('configure',{transport:emailValue('mail-transport'),recipient_hint:emailValue('mail-recipient').trim(),host:emailValue('mail-host'),port:Number(emailValue('mail-port')),security:emailValue('mail-security'),sender:emailValue('mail-sender'),username:emailValue('mail-username'),password:emailValue('mail-password')});}
-function requestEmailCode(){emailReportAction('request_code',{email:emailValue('mail-recipient').trim()});}
-function verifyEmailCode(){emailReportAction('verify',{email:emailValue('mail-recipient').trim(),code:emailValue('mail-code').trim()});}
-function saveEmailSubscription(){emailReportAction('subscribe',{weekly:document.getElementById('mail-weekly').checked,monthly:document.getElementById('mail-monthly').checked,consent:document.getElementById('mail-consent').checked,week_start:Number(emailValue('mail-week-start')||1)});}
-function weekStartOptions(selected){var names=['周一','周二','周三','周四','周五','周六','周日'],out='';for(var i=1;i<=7;i++){out+='<option value="'+i+'"'+(Number(selected)===i?' selected':'')+'>'+names[i-1]+'</option>';}return out;}
-function retryEmailReport(id){if(confirm('请先检查收件箱及垃圾邮件。确认未收到后再重试；网络中断可能发生在邮件已被接收之后，重试可能重复投递。'))emailReportAction('retry',{id:id,confirm_possible_duplicate:true});}
-async function previewEmailReport(kind){
+function switchMcpFormat(fmt){
+  mcpSnippetFormat=(fmt==='json'||fmt==='toml')?fmt:'prompt';
+  if(mcpConfigCache&&mcpConfigCache.ok)renderMcpConnect(mcpConfigCache,'');
+}
+async function copyMcpSnippet(){
+  var box=document.getElementById('mcp-config-snippet');
+  var n=document.getElementById('mcp-notice');
   try{
-    var d=await emailReportRequest('preview',{kind:kind});
-    showModal('报告预览','<div class="email-panel"><p class="muted">以下为将发送的完整邮件。仅发送到已验证邮箱。预览 10 分钟内有效。</p><iframe class="email-preview" sandbox="" title="邮件正文预览" srcdoc="'+esc(d.report.html)+'"></iframe><label class="email-consent"><input type="checkbox" id="mail-send-consent"> 我同意将这份汇总报告通过已配置的发信服务发送至已验证邮箱。</label><div class="settings-actions"><button class="settings-action" data-preview-token="'+esc(d.preview_token)+'" onclick="sendPreviewedEmail(this.dataset.previewToken)">发送这份报告</button><button class="settings-action" onclick="openEmailReports()">返回订阅设置</button></div><p id="email-notice" role="status"></p></div>','settings-modal',{returnTo:'settings'});
-  }catch(e){var n=document.getElementById('email-notice');if(n)n.textContent=e.message;}
+    await copyText(box?box.value:'');
+    if(n)n.textContent=mcpSnippetFormat==='prompt'?t('mcpQuickCopied'):t('copied');
+  }catch(e){
+    if(n)n.textContent=t('copyFailed');
+  }
 }
-function sendPreviewedEmail(token){emailReportAction('send_latest',{preview_token:token,consent:document.getElementById('mail-send-consent').checked});}
-async function deleteHistoricalWindowTitles(){
+async function deleteHistoricalWindowTitles(btn){
   var en=getLang()==='en';
   var message=en?'Delete all historical window titles stored by older builds?':'确定清除旧版本保存的全部窗口标题吗？';
-  if(!window.confirm(message))return;
+  if(!await openConfirmDialog({title:en?'Delete legacy titles':'清除历史窗口标题',message:message,danger:true}))return;
+  if(btn)btn.disabled=true;
   try{
     var r=await fetch('/api/privacy/window-titles/delete',{method:'POST'});
     var d=await r.json();
@@ -1883,26 +2114,27 @@ async function deleteHistoricalWindowTitles(){
     showModal(en?'Legacy titles removed':'历史窗口标题已清除','<div class="modal-loading">'+(en?'Removed rows: ':'已清除记录：')+esc(d.deleted_rows||0)+'</div>','settings-modal',{returnTo:'settings'});
   }catch(e){
     showModal(en?'Delete failed':'清除失败','<div class="modal-error">'+esc(e.message||'delete failed')+'</div>','settings-modal',{returnTo:'settings'});
-  }
+  }finally{if(btn&&btn.isConnected)btn.disabled=false;}
 }
-async function compactDatabase(){
+async function compactDatabase(btn){
   var en=getLang()==='en';
-  if(!window.confirm(en?'Compact the database now? Recording pauses for a few seconds.':'立即压缩数据库？期间记录会暂停几秒钟。'))return;
+  if(!await openConfirmDialog({title:en?'Compact database':'压缩数据库',message:en?'Compact the database now? Recording pauses for a few seconds.':'立即整理并压缩数据库？期间记录会暂停几秒钟。'}))return;
+  if(btn)btn.disabled=true;
   try{
     var r=await fetch('/api/db/compact',{method:'POST'});
     var d=await r.json();
     if(!r.ok||d.ok===false)throw new Error(d.error||(en?'Compaction failed':'压缩失败'));
-    var beforeMB=d.before_bytes?Math.round(d.before_bytes/1024/1024):0;
-    var afterMB=d.after_bytes?Math.round(d.after_bytes/1024/1024):0;
+    var beforeMB=d.before_bytes?(d.before_bytes/1024/1024).toFixed(1):'0.0';
+    var afterMB=d.after_bytes?(d.after_bytes/1024/1024).toFixed(1):'0.0';
     showModal(en?'Database compacted':'数据库已压缩','<div class="modal-loading">'+(en?'Size: ':'大小：')+esc(beforeMB)+' MB → '+esc(afterMB)+' MB</div>','settings-modal',{returnTo:'settings'});
   }catch(e){
     showModal(en?'Compaction failed':'压缩失败','<div class="modal-error">'+esc(e.message||(en?'Compaction failed':'压缩失败'))+'</div>','settings-modal',{returnTo:'settings'});
-  }
+  }finally{if(btn&&btn.isConnected)btn.disabled=false;}
 }
-async function saveHiddenApps(){
-  var en=getLang()==='en';
+async function saveHiddenApps(btn){
   var box=document.getElementById('hidden-apps-input');
   var list=(box&&box.value||'').split(',').map(function(s){return String(s||'').trim()}).filter(Boolean);
+  if(btn)btn.disabled=true;
   try{
     var r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hidden_apps:list})});
     var d=await r.json();
@@ -1912,18 +2144,19 @@ async function saveHiddenApps(){
     loadApps();
   }catch(e){
     showModal(t('settings'),'<div class="modal-error">'+esc(e.message||t('settingsSaveFailed'))+'</div>');
-  }
+  }finally{if(btn&&btn.isConnected)btn.disabled=false;}
 }
-async function createDataBackup(){
+async function createDataBackup(btn){
   var en=getLang()==='en';
+  if(btn)btn.disabled=true;
   try{
     var r=await fetch('/api/data/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:''})});
     var d=await r.json();
     if(!d.ok)throw new Error(d.error||(en?'Backup failed':'备份失败'));
-    showModal(t('settings'),'<div class="agent-shell"><p>'+(en?'Backup created: ':'备份已创建：')+esc(d.backup.id)+'</p><p class="muted">'+(en?'Saved to: ':'保存位置：')+esc(d.backup.path)+'</p></div>');
+    showModal(t('settings'),'<div class="agent-shell"><p>'+(en?'Backup created: ':'备份已创建：')+esc(d.backup.id)+'</p><p class="muted">'+(en?'Saved to: ':'保存位置：')+esc(d.backup.path)+'</p></div>','settings-modal',{returnTo:'settings'});
   }catch(e){
-    showModal(t('settings'),'<div class="modal-error">'+esc(e.message||(en?'Backup failed':'备份失败'))+'</div>');
-  }
+    showModal(t('settings'),'<div class="modal-error">'+esc(e.message||(en?'Backup failed':'备份失败'))+'</div>','settings-modal',{returnTo:'settings'});
+  }finally{if(btn&&btn.isConnected)btn.disabled=false;}
 }
 async function openDataBackupManager(){
   var en=getLang()==='en';
@@ -1938,39 +2171,41 @@ async function openDataBackupManager(){
           '<div><b>'+esc(b.name||b.id)+'</b></div>'+
           '<div class="muted" style="font-size:12px">'+esc(b.created_at_iso)+' · v'+esc(b.version)+' · '+Math.round(b.size/1024)+' KB · '+esc(b.source)+'</div>'+
           '<div class="settings-actions" style="margin-top:8px">'+
-            '<button class="settings-action" onclick="restoreDataBackup(\''+esc(b.id)+'\')"><b>'+(en?'Restore':'恢复')+'</b></button>'+
-            '<button class="settings-action danger" onclick="deleteDataBackup(\''+esc(b.id)+'\')"><b>'+(en?'Delete':'删除')+'</b></button>'+
+            '<button type="button" class="settings-action" onclick="restoreDataBackup(\''+esc(b.id)+'\',this)"><b>'+(en?'Restore':'恢复')+'</b></button>'+
+            '<button type="button" class="settings-action danger" onclick="deleteDataBackup(\''+esc(b.id)+'\',this)"><b>'+(en?'Delete':'删除')+'</b></button>'+
           '</div>'+
         '</div>';
       }).join('')+(backups.length?'</div>':'')+'</div>';
-    showModal((en?'Manage backups':'管理备份'),html,'agent-modal');
+    showModal((en?'Manage backups':'管理备份'),html,'agent-modal',{returnTo:'settings'});
   }catch(e){
-    showModal(t('settings'),'<div class="modal-error">'+esc(e.message||(en?'Failed to load backups':'加载备份失败'))+'</div>');
+    showModal(t('settings'),'<div class="modal-error">'+esc(e.message||(en?'Failed to load backups':'加载备份失败'))+'</div>','settings-modal',{returnTo:'settings'});
   }
 }
-async function restoreDataBackup(backupId){
+async function restoreDataBackup(backupId,btn){
   var en=getLang()==='en';
-  if(!confirm(en?'Restore will overwrite current data. A pre-restore snapshot will be created automatically. Continue?':'恢复会覆盖当前数据，系统会自动创建恢复前快照。继续吗？'))return;
+  if(!await openConfirmDialog({title:en?'Restore backup':'恢复备份',message:en?'Restore will overwrite current data. A pre-restore snapshot will be created automatically. Continue?':'恢复会覆盖当前数据，系统会自动创建恢复前快照。继续吗？',danger:true}))return;
+  if(btn)btn.disabled=true;
   try{
     var r=await fetch('/api/data/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({backup_id:backupId})});
     var d=await r.json();
     if(!d.ok)throw new Error(d.error||(en?'Restore failed':'恢复失败'));
-    showModal(t('settings'),'<div class="agent-shell"><p>'+(en?'Restored: ':'已恢复：')+esc(d.backup.id)+'</p><p class="muted">'+(en?'Please restart the app if data appears stale.':'如数据未刷新，请重启应用。')+'</p></div>');
+    showModal(t('settings'),'<div class="agent-shell"><p>'+(en?'Restored: ':'已恢复：')+esc(d.backup.id)+'</p><p class="muted">'+(en?'Please restart the app if data appears stale.':'如数据未刷新，请重启应用。')+'</p></div>','settings-modal',{returnTo:'settings'});
   }catch(e){
-    showModal(t('settings'),'<div class="modal-error">'+esc(e.message||(en?'Restore failed':'恢复失败'))+'</div>');
-  }
+    showModal(t('settings'),'<div class="modal-error">'+esc(e.message||(en?'Restore failed':'恢复失败'))+'</div>','settings-modal',{returnTo:'settings'});
+  }finally{if(btn&&btn.isConnected)btn.disabled=false;}
 }
-async function deleteDataBackup(backupId){
+async function deleteDataBackup(backupId,btn){
   var en=getLang()==='en';
-  if(!confirm(en?'Delete this backup permanently?':'永久删除这个备份吗？'))return;
+  if(!await openConfirmDialog({title:en?'Delete backup':'删除备份',message:en?'Delete this backup permanently?':'永久删除这个备份吗？',danger:true}))return;
+  if(btn)btn.disabled=true;
   try{
     var r=await fetch('/api/data/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({backup_id:backupId})});
     var d=await r.json();
     if(!d.ok)throw new Error(d.error||(en?'Delete failed':'删除失败'));
     openDataBackupManager();
   }catch(e){
-    showModal(t('settings'),'<div class="modal-error">'+esc(e.message||(en?'Delete failed':'删除失败'))+'</div>');
-  }
+    showModal(t('settings'),'<div class="modal-error">'+esc(e.message||(en?'Delete failed':'删除失败'))+'</div>','settings-modal',{returnTo:'settings'});
+  }finally{if(btn&&btn.isConnected)btn.disabled=false;}
 }
 var METRIC_EXPLAIN={
   'IR-EVT-001':{zh:'统计键盘按下事件的数量，不记录任何按键内容，是最基础的输入量。',en:'Count of captured keyboard-down events; content is never recorded. The most basic input volume.'},
@@ -2030,46 +2265,54 @@ function feedbackCategoryOptions(active){
   var items=[
     ['bug',t('feedbackBug')],['idea',t('feedbackIdea')],['question',t('feedbackQuestion')],['praise',t('feedbackPraise')],['other',t('feedbackOther')]
   ];
-  return '<select class="settings-select" id="feedback-category">'+items.map(function(item){
-    return '<option value="'+esc(item[0])+'"'+(active===item[0]?' selected':'')+'>'+esc(item[1])+'</option>';
-  }).join('')+'</select>';
+  return customSelectHtml('feedback-category',items,active,'');
 }
 function openFeedback(){
   var html='<div class="settings-panel"><div class="settings-section">'+
     '<p class="muted">'+esc(t('feedbackDesc'))+'</p>'+
-    '<div class="setting-field"><label for="feedback-category">'+esc(t('feedbackCategory'))+'</label>'+feedbackCategoryOptions('bug')+'</div>'+
+    '<div class="setting-field"><label for="feedback-category-btn">'+esc(t('feedbackCategory'))+'</label>'+feedbackCategoryOptions('bug')+'</div>'+
     '<div class="setting-field"><label for="feedback-subject">'+esc(t('feedbackSubject'))+'</label><input class="settings-input" id="feedback-subject" type="text" maxlength="200" placeholder="'+esc(t('feedbackSubjectPlaceholder'))+'" spellcheck="false"></div>'+
     '<div class="setting-field"><label for="feedback-message">'+esc(t('feedbackMessage'))+'</label><textarea class="settings-input ai-prompt-area" id="feedback-message" rows="7" maxlength="4000" spellcheck="false" placeholder="'+esc(t('feedbackMessagePlaceholder'))+'"></textarea></div>'+
     '<div class="setting-field"><label for="feedback-contact">'+esc(t('feedbackContact'))+'</label><input class="settings-input" id="feedback-contact" type="text" maxlength="200" placeholder="'+esc(t('feedbackContactPlaceholder'))+'" spellcheck="false"></div>'+
+    '<div class="feedback-inline-error" id="feedback-inline-error" role="alert" aria-live="polite"></div>'+
     '<p class="muted">'+esc(t('feedbackPrivacyNote'))+'</p>'+
     '<div class="settings-actions">'+
-      '<button class="settings-action" onclick="saveFeedback()"><b>'+esc(t('feedbackSave'))+'</b></button>'+
-      '<button class="settings-action" onclick="exportFeedback()"><b>'+esc(t('feedbackExport'))+'</b></button>'+
+      '<button type="button" class="settings-action" onclick="saveFeedback(this)"><b>'+esc(t('feedbackSave'))+'</b></button>'+
+      '<button type="button" class="settings-action" onclick="exportFeedback()"><b>'+esc(t('feedbackExport'))+'</b></button>'+
     '</div>'+
   '</div></div>';
   showModal(t('feedbackTitle'),html,'feedback-modal',{returnTo:'settings'});
 }
-async function saveFeedback(){
-  var subject=(document.getElementById('feedback-subject')||{}).value||'';
-  var message=(document.getElementById('feedback-message')||{}).value||'';
+async function saveFeedback(btn){
+  var subjectEl=document.getElementById('feedback-subject');
+  var messageEl=document.getElementById('feedback-message');
+  var errEl=document.getElementById('feedback-inline-error');
+  var subject=(subjectEl||{}).value||'';
+  var message=(messageEl||{}).value||'';
   if(!subject.trim()||!message.trim()){
-    showModal(t('feedbackTitle'),'<div class="modal-error">'+esc(t('feedbackRequired'))+'</div>','feedback-modal',{returnTo:'settings'});
+    // 行内提示而不替换弹窗，保留用户已输入内容。
+    if(errEl)errEl.textContent=t('feedbackRequired');
+    if(!subject.trim()&&subjectEl)subjectEl.focus();
+    else if(messageEl)messageEl.focus();
     return;
   }
+  if(errEl)errEl.textContent='';
   var payload={
     category:(document.getElementById('feedback-category')||{}).value||'other',
     subject:subject.trim(),
     message:message.trim(),
     contact:(document.getElementById('feedback-contact')||{}).value||''
   };
+  if(btn)btn.disabled=true;
   try{
     var r=await fetch('/api/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     var d=await r.json();
     if(!r.ok||!d.ok)throw new Error(d.error||t('feedbackSaveFailed'));
     showModal(t('feedbackTitle'),'<div class="agent-shell"><p>'+esc(t('feedbackSaved'))+'</p><p class="muted">'+esc(t('feedbackPrivacyNote'))+'</p></div>','feedback-modal',{returnTo:'settings'});
   }catch(e){
-    showModal(t('feedbackTitle'),'<div class="modal-error">'+esc(e.message||t('feedbackSaveFailed'))+'</div>','feedback-modal',{returnTo:'settings'});
-  }
+    if(errEl)errEl.textContent=e.message||t('feedbackSaveFailed');
+    else showModal(t('feedbackTitle'),'<div class="modal-error">'+esc(e.message||t('feedbackSaveFailed'))+'</div>','feedback-modal',{returnTo:'settings'});
+  }finally{if(btn&&btn.isConnected)btn.disabled=false;}
 }
 async function exportFeedback(){
   try{
@@ -2117,12 +2360,22 @@ async function resetAgentPrompt(){
   if(box)box.value='';
   await saveAiSettings();
 }
+async function clearAiApiKey(){
+  try{
+    var r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clear_ai_api_key:true})});
+    var d=await r.json();
+    if(!r.ok||!d.ok)throw new Error(d.error||t('settingsSaveFailed'));
+    renderSettings(d.settings||{});
+  }catch(e){showModal(t('settings'),'<div class="modal-error">'+esc(e.message||t('settingsSaveFailed'))+'</div>')}
+}
 async function saveAiSettings(){
   var patch={
     ai_provider:(document.getElementById('ai-provider-choice')||{}).value||SETTINGS_STATE.ai_provider,
-    ai_api_key:(document.getElementById('ai-api-key')||{}).value||'',
     ai_agent_prompt:(document.getElementById('ai-agent-prompt')||{}).value||''
   };
+  // 仅当用户在输入框中显式键入新 Key 时回写，避免切换服务商或提示词时意外覆盖已加密保存的 Key。
+  var typedKey=String((document.getElementById('ai-api-key')||{}).value||'').trim();
+  if(typedKey)patch.ai_api_key=typedKey;
   try{
     var r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});
     var d=await r.json();
@@ -2153,18 +2406,6 @@ async function saveSupportUrl(){
     SETTINGS_STATE=Object.assign({},SETTINGS_STATE,d.settings||{});
     renderSettings(SETTINGS_STATE);
   }catch(e){showModal(t('settings'),'<div class="modal-error">'+esc(e.message||t('settingsSaveFailed'))+'</div>')}
-}
-async function openCreatorWebsite(event){
-  if(event)event.preventDefault();
-  var value='https://keeppoiesis.com/';
-  try{
-    if(window.pywebview&&window.pywebview.api&&window.pywebview.api.open_url){
-      var opened=await window.pywebview.api.open_url(value);
-      if(opened)return false;
-    }
-    window.open(value,'_blank','noopener,noreferrer');
-  }catch(e){window.open(value,'_blank','noopener,noreferrer')}
-  return false;
 }
 async function openSupport(){
   var value=String((SETTINGS_STATE&&SETTINGS_STATE.support_url)||'').trim();
@@ -2371,12 +2612,64 @@ async function openAppDetail(app){
     showModal(friendlyName(app),'<div class="modal-error">'+esc(t('appRecordFailed'))+'</div>','app-detail-modal');
   }
 }
+function fmtMinCompact(mins){
+  var m=Math.max(0,Math.round(Number(mins)||0));
+  if(m<60)return m+'m';
+  var h=Math.floor(m/60),rem=m%60;
+  return rem?(h+'h '+rem+'m'):(h+'h');
+}
+function shortRungLabel(rung){
+  if(!rung)return '—';
+  var id=rung.id||'';
+  if(getLang()==='en'){
+    return {frenzy:'Peak',elite:'High',prolific:'Solid+',normal:'Steady',rest:'Light'}[id]||rung.label||'—';
+  }
+  return {frenzy:'疯魔档',elite:'头排档',prolific:'正常上段',normal:'正常低段',rest:'轻量休整'}[id]||rung.label||'—';
+}
+function renderRhythmSummaryBlock(d){
+  var rp=(d&&d.rhythm_profile)||(d&&d.summary&&d.summary.rhythm_profile)||null;
+  var verifyCount=Number((d&&d.grounding&&d.grounding.tool_calls_used)||(d&&Array.isArray(d.tool_trace)&&d.tool_trace.length)||0);
+  var verifyPill=verifyCount>0
+    ? '<div class="rhythm-verify-pill">'+esc(t('rhythmDrillVerified').replace('{n}',String(verifyCount)))+'</div>'
+    : '';
+  if(!rp)return verifyPill;
+  if(rp.time_layers){
+    var tl=rp.time_layers||{};
+    var base=rp.baseline_reading||{};
+    var silentM=Math.round(Number(tl.silent_dwell_minutes||0));
+    var cell3Val=silentM>=15?fmtMinCompact(silentM):((base.mean_kb_density||0)+' '+t('rhythmKbPerMin'));
+    var cell3Lbl=silentM>=15?t('rhythmSilent'):t('rhythmDensity');
+    var waves=(Array.isArray(rp.work_waves)?rp.work_waves:[]).slice().sort(function(a,b){
+      return ((b.keyboard||0)+(b.engaged_minutes||0)*40)-((a.keyboard||0)+(a.engaged_minutes||0)*40);
+    }).slice(0,3);
+    var waveHtml=waves.length
+      ? '<div class="rhythm-waves">'+waves.map(function(w){
+          return '<div class="rhythm-wave-row">'+
+            '<b>'+esc((w.start||'')+'–'+(w.end||''))+'</b>'+
+            '<em>'+esc(w.dominant_app_name||'')+' · '+esc(w.state_label||'')+'</em>'+
+            '<span>'+esc(fmtMinCompact(w.engaged_minutes))+' · '+esc(String(w.kb_density||0))+' '+esc(t('rhythmKbPerMin'))+'</span>'+
+          '</div>';
+        }).join('')+'</div>'
+      : '';
+    return verifyPill+
+      '<div class="rhythm-card">'+
+        '<div class="rhythm-strip">'+
+          '<div class="rhythm-cell"><b>'+esc(fmtMinCompact(tl.present_minutes))+'</b><span>'+esc(t('rhythmPresent'))+'</span></div>'+
+          '<div class="rhythm-cell"><b>'+esc(fmtMinCompact(tl.engaged_minutes))+'</b><span>'+esc(t('rhythmEngaged'))+'</span></div>'+
+          '<div class="rhythm-cell"><b>'+esc(cell3Val)+'</b><span>'+esc(cell3Lbl)+'</span></div>'+
+          '<div class="rhythm-cell"><b>'+esc(shortRungLabel(base.day_rung))+'</b><span>'+esc(t('rhythmRung'))+'</span></div>'+
+        '</div>'+
+        waveHtml+
+      '</div>';
+  }
+  return verifyPill;
+}
 function renderInsights(d,opts){
   opts=opts||{};
   var findings=d.findings&&d.findings.length?d.findings:(d.judgments||[]);
   var en=getLang()==='en';
   var scope=d.scope||'week';
-  var findingHtml=findings.length?findings.slice(0,3).map(function(x){
+  var findingHtml=findings.length?findings.slice(0,4).map(function(x){
     return '<div class="insight-item clue"><span class="insight-badge"></span><span>'+esc(x)+'</span></div>';
   }).join(''):'<div class="insight-item">'+(en?'Not enough concentrated records yet.':'记录还不够集中，暂时无法选出稳定线索。')+'</div>';
   var actionHtml=scope==='day'
@@ -2451,6 +2744,7 @@ function renderAiTextSection(title,items,kind){
 function renderAiResponseBody(d,findingHtml){
   var en=getLang()==='en';
   return '<div class="insight-list"><div class="insight-item lead">'+esc(d.conclusion||(en?'Not enough records yet.':'当前记录还不足以形成稳定结论。'))+'</div></div>'+
+    renderRhythmSummaryBlock(d)+
     (findingHtml?'<div class="insight-section"><h3>'+esc(t('aiFindings'))+'</h3><div class="insight-list">'+findingHtml+'</div></div>':'')+
     renderAiTextSection(t('aiQuestions'),d.reflection_questions,'clue')+
     renderAiTextSection(t('aiSuggestions'),d.suggestions,'suggestion')+
@@ -2761,7 +3055,8 @@ function renderHeatmap(){
     if(weekLbl)weekLbl.style.setProperty('--heat-day-count',dayCount);
     var now=new Date(),today=todayIso(),nowHour=now.getHours();
     var nowText=document.getElementById('heat-now-text');
-    if(nowText)nowText.innerHTML='<span class="recording-dot" aria-hidden="true"></span>'+esc(t('recordingNow'))+' · '+fmtHourRange(nowHour);
+    var defaultNowHtml='<span class="recording-dot" aria-hidden="true"></span>'+esc(t('recordingNow'))+' · '+fmtHourRange(nowHour);
+    if(nowText)nowText.innerHTML=defaultNowHtml;
     hourLbl.innerHTML='';
     dayLbl.innerHTML=days.map(function(d,i){
       var dt=new Date(d.date+'T00:00:00');
@@ -2780,21 +3075,21 @@ function renderHeatmap(){
         var m=(days[c].mouse_hourly&&days[c].mouse_hourly[h])||0;
         var label=fmtHourRange(h)+' · '+t('keyboardShort')+' '+fmtNum(k)+' · '+t('mouseShort')+' '+fmtNum(m);
         var isNow=days[c].date===today&&h===nowHour;
-        cells+='<div class="hc'+(isNow?' now':'')+'" style="background:'+heatColor(v,mx)+'" data-date="'+esc(days[c].date)+'" data-hour="'+h+'" data-tip="'+tipAttr(label)+'"></div>';
+        cells+='<div class="hc'+(isNow?' now':'')+'" tabindex="0" role="button" aria-label="'+tipAttr(days[c].date+' '+label)+'" style="background:'+heatColor(v,mx)+'" data-date="'+esc(days[c].date)+'" data-hour="'+h+'" data-tip="'+tipAttr(label)+'"></div>';
       }
       cells+='</div>';
     }
     grid.innerHTML=cells;
     grid.querySelectorAll('.hc[data-tip]').forEach(function(cell){
-      cell.addEventListener('mouseenter',function(){
-        if(nowText)nowText.textContent=cell.dataset.tip||fmtHourRange(nowHour);
-      });
-      cell.addEventListener('mouseleave',function(){
-        if(nowText)nowText.textContent=fmtHourRange(nowHour);
-      });
-      cell.addEventListener('click',function(){
-        openHourDetail(cell.dataset.date,Number(cell.dataset.hour||0));
-      });
+      var showTip=function(){if(nowText)nowText.textContent=cell.dataset.tip||fmtHourRange(nowHour);};
+      var restoreTip=function(){if(nowText)nowText.innerHTML=defaultNowHtml;};
+      var openCell=function(){openHourDetail(cell.dataset.date,Number(cell.dataset.hour||0));};
+      cell.addEventListener('mouseenter',showTip);
+      cell.addEventListener('focus',showTip);
+      cell.addEventListener('mouseleave',restoreTip);
+      cell.addEventListener('blur',restoreTip);
+      cell.addEventListener('click',openCell);
+      cell.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();openCell();}});
     });
     paintHeatLegend(mx);
   }catch(e){}
@@ -2810,16 +3105,23 @@ function renderMonthHeatmap(){
     grid.style.removeProperty('--heat-day-count');
     dayLbl.innerHTML='';
     if(weekLbl)weekLbl.innerHTML='';
-    if(nowText)nowText.innerHTML=monthHeatmap?'<span class="heat-period-label">'+esc(monthHeatmap.month)+'</span>':'';
+    var monthHeadHtml=monthHeatmap?'<span class="heat-period-label">'+esc(monthHeatmap.month)+'</span>':'';
+    if(nowText)nowText.innerHTML=monthHeadHtml;
     grid.innerHTML=days.map(function(d){
       var label=fmtDateLabel(d.date)+' · '+t('keyboardShort')+' '+fmtNum(d.keyboard||0)+' · '+t('mouseShort')+' '+fmtNum(d.mouse||0);
       var future=d.date>todayIso();
-      return '<div class="month-cell'+(d.date===selectedDate?' selected':'')+(future?' future':'')+'" style="background:'+heatColor(selectedDayValue(d),mx)+'" data-date="'+esc(d.date)+'" data-tip="'+tipAttr(label)+'" title="'+esc(label)+'"></div>';
+      return '<div class="month-cell'+(d.date===selectedDate?' selected':'')+(future?' future':'')+'"'+(future?'':' tabindex="0" role="button"')+' aria-label="'+tipAttr(label)+'" style="background:'+heatColor(selectedDayValue(d),mx)+'" data-date="'+esc(d.date)+'" data-tip="'+tipAttr(label)+'" title="'+esc(label)+'"></div>';
     }).join('');
     grid.querySelectorAll('.month-cell[data-tip]').forEach(function(cell){
-      cell.addEventListener('mouseenter',function(){if(nowText)nowText.textContent=cell.dataset.tip||''});
-      cell.addEventListener('mouseleave',function(){if(nowText)nowText.textContent=monthHeatmap?monthHeatmap.month:''});
-      cell.addEventListener('click',function(){jumpToHeatDate(cell.dataset.date||'')});
+      var showTip=function(){if(nowText)nowText.textContent=cell.dataset.tip||''};
+      var restoreTip=function(){if(nowText)nowText.innerHTML=monthHeadHtml};
+      var jump=function(){if(!cell.classList.contains('future'))jumpToHeatDate(cell.dataset.date||'')};
+      cell.addEventListener('mouseenter',showTip);
+      cell.addEventListener('focus',showTip);
+      cell.addEventListener('mouseleave',restoreTip);
+      cell.addEventListener('blur',restoreTip);
+      cell.addEventListener('click',jump);
+      cell.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();jump();}});
     });
     updateHeatPeriodControls();
     paintHeatLegend(mx);
@@ -2934,24 +3236,35 @@ async function loadYearHeatmap(){
 var lastAppsLayoutSignature='';
 function renderApps(apps){
   try{
-    apps=apps||[];
-    apps=apps.filter(appVisible);
+    var rawApps=apps||[];
+    apps=rawApps.filter(appVisible);
+    var hiddenCount=Math.max(0,rawApps.length-apps.length);
     agentAppsCount=apps.length;
-    if(!apps.length){document.getElementById('app-list').innerHTML='<div class="empty">'+t(selectedDate===todayIso()?'waitingToday':'noData')+'</div>';document.getElementById('app-count').textContent='';syncAgentChrome();return;}
+    var countEl=document.getElementById('app-count');
+    if(!apps.length){
+      document.getElementById('app-list').innerHTML='<div class="empty">'+t(selectedDate===todayIso()?'waitingToday':'noData')+'</div>';
+      if(countEl)countEl.textContent=hiddenCount?t('hiddenCountNote').replace('{n}',hiddenCount):'';
+      syncAgentChrome();
+      return;
+    }
     var maxResponses=apps.reduce(function(a,b){return Math.max(a,b.responses||0)},0);
     var maxSeconds=apps.reduce(function(a,b){return Math.max(a,b.seconds||0)},0);
-    var totalResponses=apps.reduce(function(a,b){return a+(b.responses||0)},0);
     var totalSeconds=apps.reduce(function(a,b){return a+(b.seconds||0)},0);
     var topApps=apps.slice(0,8);
-    document.getElementById('app-count').textContent='';
+    if(countEl)countEl.textContent=hiddenCount?t('hiddenCountNote').replace('{n}',hiddenCount):'';
+    var editPencilSvg='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
     var signature=topApps.map(function(a){return [a.app,a.path||'',a.label||''].join('|')}).join('||');
     if(signature!==lastAppsLayoutSignature){
       lastAppsLayoutSignature=signature;
       document.getElementById('app-list').innerHTML=topApps.map(function(a,i){
-        return '<div class="app-row" data-app="'+esc(encodeURIComponent(a.app))+'"><div class="app-rank '+(RANKS[i]||'rx')+'">'+(i+1)+'</div>'+iconHtml(a)+'<div class="app-name" title="'+esc(friendlyName(a.app))+'">'+esc(appDisplayName(a))+'</div><div class="app-meta"></div><div class="app-track"><div class="app-fill '+FILLS[i%FILLS.length]+'"></div></div><button type="button" class="app-label-btn" data-app="'+esc(encodeURIComponent(a.app))+'" title="'+esc(t('appLabelEdit'))+'" aria-label="'+esc(t('appLabelEdit'))+'">✎</button></div>';
+        return '<div class="app-row" tabindex="0" role="button" data-app="'+esc(encodeURIComponent(a.app))+'"><div class="app-rank '+(RANKS[i]||'rx')+'">'+(i+1)+'</div>'+iconHtml(a)+'<div class="app-name" title="'+esc(friendlyName(a.app))+'">'+esc(appDisplayName(a))+'</div><div class="app-meta"></div><div class="app-track"><div class="app-fill '+FILLS[i%FILLS.length]+'"></div></div><button type="button" class="app-label-btn" data-app="'+esc(encodeURIComponent(a.app))+'" title="'+esc(t('appLabelEdit'))+'" aria-label="'+esc(t('appLabelEdit'))+'">'+editPencilSvg+'</button></div>';
       }).join('');
       document.querySelectorAll('.app-row[data-app]').forEach(function(row){
         row.addEventListener('click',function(){openAppDetail(decodeURIComponent(row.dataset.app))});
+        row.addEventListener('keydown',function(ev){
+          if(ev.target!==row)return;
+          if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();openAppDetail(decodeURIComponent(row.dataset.app));}
+        });
       });
       document.querySelectorAll('.app-label-btn[data-app]').forEach(function(btn){
         btn.addEventListener('click',function(e){
@@ -2963,6 +3276,7 @@ function renderApps(apps){
       });
     }
     var rows=document.querySelectorAll('.app-row[data-app]');
+    var en=getLang()==='en';
     topApps.forEach(function(a,i){
       var row=rows[i];
       if(!row)return;
@@ -2972,7 +3286,12 @@ function renderApps(apps){
       var fill=row.querySelector('.app-fill'),meta=row.querySelector('.app-meta');
       if(fill)fill.style.width=pct.toFixed(1)+'%';
       if(meta){
-        meta.textContent=fmtTime(seconds)+' · '+durationShare.toFixed(0)+'%';
+        // 进度条按 responses 排序并缩放时，主文案同步展示 responses + 时长，避免“条满数小”口径矛盾。
+        if(maxResponses>0){
+          meta.textContent=fmtNum(responses)+(en?' ':'')+t('appRespUnit')+' · '+fmtTime(seconds);
+        }else{
+          meta.textContent=fmtTime(seconds)+' · '+durationShare.toFixed(0)+'%';
+        }
       }
     });
     syncAgentChrome();
@@ -3148,9 +3467,9 @@ async function loadData(options) {
 }
 
 /* ── Init ──────────────────────── */
-// 视觉检查钩子：/?autostep=fn1;fn2 会在 init 完成后依次执行，仅用于
-// headless 截图与本地视觉回归，正常用户不会携带该参数。
+// 视觉检查钩子：仅在测试夹具显式注入 window.__DR_FIXTURE_MODE__ 时启用，生产模式绝不执行查询串代码。
 function runAutostep(){
+  if(!window.__DR_FIXTURE_MODE__)return;
   var raw=new URLSearchParams(location.search).get('autostep');
   if(!raw)return;
   raw.split(';').forEach(function(expr){
@@ -3160,6 +3479,35 @@ function runAutostep(){
   });
 }
 
+var desktopWindowRevealed=false;
+function revealDesktopWindow(){
+  if(desktopWindowRevealed)return;
+  desktopWindowRevealed=true;
+  function _fire(){
+    try{
+      if(window.pywebview&&window.pywebview.api&&typeof window.pywebview.api.reveal==='function'){
+        window.pywebview.api.reveal();
+      }
+    }catch(e){}
+  }
+  if(typeof requestAnimationFrame==='function'){
+    requestAnimationFrame(function(){requestAnimationFrame(_fire);});
+  }else{
+    _fire();
+  }
+}
+window.__kxOnWindowResume=function(){
+  var nowToday=todayIso();
+  if(nowToday!==lastKnownToday){
+    lastKnownToday=nowToday;
+    if(!userPinnedDate){
+      selectedDate=nowToday;
+      updateDateControls();
+    }
+  }
+  loadData({force:true});
+};
+
 async function init(){
   try{
     selectedDate=todayIso();
@@ -3168,14 +3516,21 @@ async function init(){
     document.getElementById('date-prev')?.addEventListener('click',function(){changeDate(-1)});
     document.getElementById('date-next')?.addEventListener('click',function(){changeDate(1)});
     updateDateControls();
+    if(window.__DR_BOOTSTRAP__&&window.__DR_BOOTSTRAP__.today&&isSelectedToday()){
+      try{
+        writeDashboardCache(selectedDate,'day',window.__DR_BOOTSTRAP__.today);
+        render(window.__DR_BOOTSTRAP__.today);
+      }catch(e){}
+    }
     loadAgentPurposes();
     await loadData();
-    var firstRun=maybeShowIntro();
+    revealDesktopWindow();
+    var firstRun=await maybeShowIntro();
     if(firstRun){aiGuidePending=true;}
     runAutostep();
     setTimeout(checkUpdateSilently, 2500);
 
-    // 定时刷新（降低频率以节省电量）
+    // 定时刷新（仅窗口可见且处于今日视图时轮询）
     setInterval(async function(){
       var nowToday=todayIso();
       if(nowToday!==lastKnownToday){
@@ -3191,7 +3546,7 @@ async function init(){
         var r=await fetch('/api/today');
         render(await r.json());
       }catch(e){}
-    }, 3500);
+    }, 4000);
 
     setInterval(function(){
       if(document.hidden)return;
@@ -3258,3 +3613,16 @@ document.addEventListener('visibilitychange', () => {
 });
 
 init();
+
+async function openCreatorWebsite(event){
+  if(event)event.preventDefault();
+  var value='https://keeppoiesis.com/';
+  try{
+    if(window.pywebview&&window.pywebview.api&&window.pywebview.api.open_url){
+      var opened=await window.pywebview.api.open_url(value);
+      if(opened)return false;
+    }
+    window.open(value,'_blank','noopener,noreferrer');
+  }catch(e){window.open(value,'_blank','noopener,noreferrer')}
+  return false;
+}

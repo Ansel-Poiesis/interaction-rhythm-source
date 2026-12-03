@@ -132,7 +132,8 @@ def build_evidence(snapshot: Path, end_date: str, kind="weekly", zone="Asia/Shan
     hi = datetime.combine(end, time.min, tzinfo=tz)
     if hi > datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0):
         raise ValueError("report period must be complete")
-    with sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True) as conn:
+    conn = sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
         conn.execute("PRAGMA query_only=ON")
         rows = conn.execute(
             "SELECT started_at,process_name,keyboard_down_count,mouse_button_count,"
@@ -147,10 +148,13 @@ def build_evidence(snapshot: Path, end_date: str, kind="weekly", zone="Asia/Shan
         ).fetchall()
         foreground = conn.execute(
             "SELECT process_name,started_at,ended_at FROM foreground_intervals "
-            "WHERE health_state='running' AND julianday(started_at)<julianday(?) "
+            "WHERE health_state='running' AND LOWER(process_name) NOT IN ('lockapp.exe', 'logonui.exe') "
+            "AND julianday(started_at)<julianday(?) "
             "AND julianday(ended_at)>julianday(?) ORDER BY julianday(started_at),julianday(ended_at)",
             (hi.isoformat(), lo.isoformat()),
         ).fetchall()
+    finally:
+        conn.close()
 
     hidden = {str(v).strip().lower().removesuffix(".exe") for v in hidden_apps}
     names = {r[1] for r in rows} | {r[0] for r in foreground}

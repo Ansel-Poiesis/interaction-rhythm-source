@@ -1,12 +1,11 @@
 ﻿"""系统托盘图标与应用图标生成。"""
 from pathlib import Path
-from PIL import Image
 
 import config
 
 
-def make_icon(size: int = 256) -> Image.Image:
-    """从项目母版生成指定尺寸的应用图标。"""
+def make_icon(size: int = 256):
+    """从项目母版生成指定尺寸的应用图标（按需惰性加载 PIL，避免常驻后台占内存）。"""
     from icon_assets import make_icon_image
 
     return make_icon_image(size)
@@ -19,11 +18,18 @@ def make_ico(ico_path: str):
     write_ico(ico_path)
 
 
-def create_tray(tracker, port: int, shutdown_callback=None):
-    """返回 (icon, start_fn)。Windows 原生托盘，避免 pystray 菜单延迟。"""
+def create_tray(
+    tracker,
+    port: int,
+    shutdown_callback=None,
+    open_dashboard_callback=None,
+    icon_path: str | None = None,
+):
+    """返回 (icon, start_fn)。Windows 原生托盘，零 PIL/WebView2 常驻依赖。"""
     import ctypes
     import ctypes.wintypes as wintypes
     import os
+    import sys
     import tempfile
     import threading
     import time
@@ -146,6 +152,9 @@ def create_tray(tracker, port: int, shutdown_callback=None):
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    WM_TASKBARCREATED = user32.RegisterWindowMessageW("TaskbarCreated")
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
@@ -170,7 +179,7 @@ def create_tray(tracker, port: int, shutdown_callback=None):
         try:
             from window import _find_hwnd, _restore_main_window, _window_has_webview
             hwnd = _find_hwnd(config.APP_NAME)
-            if hwnd and _window_has_webview(hwnd, wait=2.5):
+            if hwnd and _window_has_webview(hwnd, wait=1.0):
                 _restore_main_window(hwnd)
                 return True
         except Exception:
@@ -178,19 +187,11 @@ def create_tray(tracker, port: int, shutdown_callback=None):
         return False
 
     def _open_dashboard():
+        if open_dashboard_callback is not None:
+            threading.Thread(target=open_dashboard_callback, daemon=True).start()
+            return
         if _restore_window():
             return
-        # 窗口存在但 WebView 未挂载：先尝试重新加载一次，仍失败则退回浏览器。
-        try:
-            import webview
-            windows = getattr(webview, "windows", None)
-            if windows:
-                windows[0].load_url(f"http://127.0.0.1:{port}?desktop=1&frameless=1&nativebar=1")
-                time.sleep(0.8)
-                if _restore_window():
-                    return
-        except Exception:
-            pass
         webbrowser.open(f"http://127.0.0.1:{port}")
 
     def _refresh_now(icon):
@@ -208,6 +209,18 @@ def create_tray(tracker, port: int, shutdown_callback=None):
             pass
         os._exit(0)
 
+    def _quit_app(icon):
+        icon.delete()
+        if shutdown_callback is not None:
+            def _run_shutdown():
+                try:
+                    shutdown_callback()
+                finally:
+                    icon.stop()
+            threading.Thread(target=_run_shutdown, daemon=True).start()
+            return
+        _hard_exit(icon)
+
     class NativeTrayIcon:
         def __init__(self):
             self.hwnd = None
@@ -217,8 +230,38 @@ def create_tray(tracker, port: int, shutdown_callback=None):
             self._hinstance = kernel32.GetModuleHandleW(None)
             self._wndproc = WNDPROC(self._window_proc)
             self._deleted = False
+            self._stop_event = threading.Event()
+
+        def _find_existing_icon(self) -> Path | None:
+            candidates = []
+            if icon_path:
+                candidates.append(Path(icon_path))
+            if getattr(sys, "frozen", False):
+                exe = Path(sys.executable)
+                candidates.extend([
+                    exe.with_suffix(".ico"),
+                    exe.parent / "InteractionRhythm.ico",
+                    exe.parent / "data" / f"{config.APP_NAME}.ico",
+                ])
+            else:
+                root = Path(__file__).parent
+                candidates.extend([
+                    root / "app.ico",
+                    root / "dist" / "current" / "InteractionRhythm" / "InteractionRhythm.ico",
+                ])
+            for candidate in candidates:
+                try:
+                    if candidate.is_file() and candidate.stat().st_size >= 512:
+                        return candidate
+                except OSError:
+                    continue
+            return None
 
         def _icon_path(self):
+            existing = self._find_existing_icon()
+            if existing is not None:
+                self._icon_file = None
+                return str(existing)
             temp_dir = Path(tempfile.gettempdir())
             for stale in temp_dir.glob("kouxian-tray*.ico"):
                 try:
@@ -262,12 +305,43 @@ def create_tray(tracker, port: int, shutdown_callback=None):
             if not self.hicon:
                 raise RuntimeError("Native tray icon loading failed")
 
+        def _cleanup_failed_init(self):
+            if self.hwnd:
+                try:
+                    user32.DestroyWindow(self.hwnd)
+                except Exception:
+                    pass
+                self.hwnd = None
+            if self.hicon:
+                try:
+                    user32.DestroyIcon(self.hicon)
+                except Exception:
+                    pass
+                self.hicon = None
+            if self._icon_file:
+                try:
+                    self._icon_file.unlink()
+                except OSError:
+                    pass
+                self._icon_file = None
+
         def add(self):
-            self._register_window()
-            self._load_icon()
-            nid = self._make_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP, _tooltip())
-            if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+            try:
+                self._register_window()
+                self._load_icon()
+                nid = self._make_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP, _tooltip())
+                # 登录自启或 Explorer 重启瞬间壳层可能尚未就绪，带退避重试避免托盘永久丢失。
+                for delay in (0.0, 0.3, 0.6, 1.0, 1.5, 2.0):
+                    if delay:
+                        time.sleep(delay)
+                    if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+                        self._deleted = False
+                        return
                 raise RuntimeError("Native tray icon add failed")
+            except Exception:
+                # 严禁遗留未消费消息泵的僵尸 HWND（否则同进程 EnumWindows -> GetWindowTextW 会死锁）。
+                self._cleanup_failed_init()
+                raise
 
         def update_tooltip(self, tooltip):
             if self._deleted or not self.hwnd:
@@ -281,6 +355,15 @@ def create_tray(tracker, port: int, shutdown_callback=None):
             self._deleted = True
             nid = self._make_nid(0)
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+
+        def stop(self):
+            self._stop_event.set()
+            hwnd = self.hwnd
+            if hwnd:
+                try:
+                    user32.PostMessageW(hwnd, WM_DESTROY, 0, 0)
+                except Exception:
+                    pass
 
         def _show_menu(self):
             menu = user32.CreatePopupMenu()
@@ -307,12 +390,19 @@ def create_tray(tracker, port: int, shutdown_callback=None):
                 elif command == ID_REFRESH:
                     _refresh_now(self)
                 elif command == ID_QUIT:
-                    _hard_exit()
+                    _quit_app(self)
                 user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
             finally:
                 user32.DestroyMenu(menu)
 
         def _window_proc(self, hwnd, msg, wparam, lparam):
+            if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
+                # Explorer 重启后自动重新挂载托盘图标。
+                if not self._stop_event.is_set() and self.hicon:
+                    nid = self._make_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP, _tooltip())
+                    if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+                        self._deleted = False
+                return 0
             if msg == WM_TRAY:
                 if lparam == WM_LBUTTONUP:
                     _open_dashboard()
@@ -329,7 +419,7 @@ def create_tray(tracker, port: int, shutdown_callback=None):
                     _refresh_now(self)
                     return 0
                 if command == ID_QUIT:
-                    _hard_exit(self)
+                    _quit_app(self)
                     return 0
             elif msg == WM_DESTROY:
                 self.delete()
@@ -343,6 +433,7 @@ def create_tray(tracker, port: int, shutdown_callback=None):
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
+            self._stop_event.set()
             self.delete()
             if self.hicon:
                 try:
@@ -358,8 +449,7 @@ def create_tray(tracker, port: int, shutdown_callback=None):
     icon = NativeTrayIcon()
 
     def _refresh():
-        while True:
-            time.sleep(30)
+        while not icon._stop_event.wait(30):
             try:
                 icon.update_tooltip(_tooltip())
             except Exception:

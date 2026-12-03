@@ -182,6 +182,66 @@ class DateQueryOptimizationTests(unittest.TestCase):
             conn.close()
         self.assertEqual(ver, "2")
 
+    def test_foreign_keys_enabled_and_future_schema_version_rejected_before_ddl(self):
+        self.assertEqual(self.db._conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        worker_fk = []
+
+        def check_worker():
+            try:
+                worker_fk.append(self.db._conn.execute("PRAGMA foreign_keys").fetchone()[0])
+            finally:
+                self.db.close_thread_connection()
+
+        t = threading.Thread(target=check_worker)
+        t.start()
+        t.join(timeout=5)
+        self.assertEqual(worker_fk, [1])
+
+        future_path = Path(self.temp_dir.name) / "future.db"
+        conn = sqlite3.connect(future_path)
+        try:
+            conn.execute("CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            conn.execute("INSERT INTO schema_meta VALUES('schema_version','99','2026-11-29T00:00:00')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with self.assertRaisesRegex(RuntimeError, "v99"):
+            DB(future_path)
+        # 拒绝打开时不得执行任何 DDL（不能建出额外业务表）
+        conn = sqlite3.connect(future_path)
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            ver = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(tables, {"schema_meta"})
+        self.assertEqual(ver, "99")
+
+    def test_corpus_profile_reports_true_last_date_and_uses_range_index(self):
+        for d in ("2026-06-06", "2026-11-28"):
+            self.db._conn.execute(
+                "INSERT INTO daily_totals(date,keyboard,mouse,responses,updated_at) VALUES(?,?,?,?,?)",
+                (d, 10, 5, 15, f"{d}T23:59:59"),
+            )
+        self.db._conn.commit()
+        profile = self.db.corpus_profile()
+        self.assertEqual(profile["first_date"], "2026-06-06")
+        self.assertEqual(profile["last_date"], "2026-11-28")
+        self.assertEqual(profile["total_input_events"], 30)
+
+        plan = " | ".join(
+            row[3]
+            for row in self.db._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT COALESCE(SUM(COALESCE(d.keyboard,0)+COALESCE(d.mouse,0)),0) "
+                "FROM daily_totals d WHERE NOT EXISTS ("
+                "  SELECT 1 FROM interaction_buckets b "
+                "  WHERE b.started_at >= d.date AND b.started_at < date(d.date, '+1 day')"
+                ")"
+            ).fetchall()
+        )
+        self.assertIn("USING COVERING INDEX idx_bucket_started", plan)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#f7f7f7">
   <meta name="description" content="不读取内容的数字手感与应用强度观察器">
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -84,7 +84,7 @@
       <div class="heat-foot">
         <span class="heat-range"><button type="button" id="heat-week-btn" class="active" onclick="setHeatRange('week')">周</button><button type="button" id="heat-month-btn" onclick="setHeatRange('month')">月</button><button type="button" id="heat-year-btn" onclick="setHeatRange('year')">年</button></span>
         <span class="heat-period-nav" id="heat-period-nav"><button type="button" id="heat-period-prev" onclick="changeHeatPeriod(-1)" aria-label="上一周期" title="上一周期">‹</button><button type="button" id="heat-period-next" onclick="changeHeatPeriod(1)" aria-label="下一周期" title="下一周期">›</button></span>
-        <div class="heat-legend"><span id="lg-less">less</span><div class="lg-cells" id="heat-lg"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><span id="lg-more">more</span></div>
+        <div class="heat-legend"><span id="lg-less">少</span><div class="lg-cells" id="heat-lg"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><span id="lg-more">多</span></div>
       </div>
     </div>
 
@@ -112,16 +112,25 @@
     </div>
   </div>
 
-  <div class="modal" id="modal" hidden>
+  <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" hidden>
     <div class="modal-card" id="modal-card">
       <div class="modal-head">
         <div class="modal-title" id="modal-title"></div>
         <div class="modal-head-extra" id="modal-head-extra"></div>
-        <button class="modal-close" onclick="closeModal()" title="关闭" aria-label="关闭">
+        <button class="modal-close" type="button" onclick="closeModal()" title="关闭" aria-label="关闭">
           <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>
       <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <div class="modal confirm-layer" id="inline-dialog" role="alertdialog" aria-modal="true" aria-labelledby="inline-dialog-title" hidden>
+    <div class="modal-card inline-dialog-card">
+      <div class="modal-head">
+        <div class="modal-title" id="inline-dialog-title"></div>
+      </div>
+      <div class="modal-body" id="inline-dialog-body"></div>
     </div>
   </div>
 

@@ -120,24 +120,32 @@ def fixture_replay(db: DB, date: str) -> dict:
     return result
 
 
-def configure_service(server: StatsServer, db: DB, email_inbox: Path | None = None) -> None:
+def configure_service(server: StatsServer, db: DB) -> None:
     handler = server._httpd.RequestHandlerClass
     service = handler.service
-    def fixture_email_send(config, recipient, subject, text, body, message_id):
-        # UI fixtures never contact a real SMTP service or send personal data.
-        if email_inbox:
-            email_inbox.parent.mkdir(parents=True, exist_ok=True)
-            with email_inbox.open("a", encoding="utf-8") as output:
-                output.write(json.dumps({"recipient": recipient, "subject": subject,
-                                         "text": text, "html": body}, ensure_ascii=False) + "\n")
-    service.email_report_manager().send = fixture_email_send
-    from interaction_rhythm import agently_transport
-    agently_transport.check_connection = lambda _sender: None
     state = fixture_settings()
     original_serve_static = handler._serve_static
 
     def serve_static(request) -> None:
-        if urlparse(request.path).path == "/__fixture/mobile":
+        parsed_path = urlparse(request.path).path
+        if parsed_path in ("/", "/index.html"):
+            index_file = REPO_ROOT / "static" / "index.html"
+            html_text = index_file.read_text(encoding="utf-8")
+            injected = html_text.replace(
+                "</head>",
+                "<script>window.__DR_FIXTURE_MODE__=true;</script></head>",
+                1,
+            ).encode("utf-8")
+            request.send_response(200)
+            request.send_header("Content-Type", "text/html; charset=utf-8")
+            request.send_header("Content-Length", str(len(injected)))
+            request.send_header("X-Content-Type-Options", "nosniff")
+            if getattr(request, "_guard", None):
+                request.send_header("Set-Cookie", request._guard.cookie_header())
+            request.end_headers()
+            request.wfile.write(injected)
+            return
+        if parsed_path == "/__fixture/mobile":
             body = (
                 '<!doctype html><html><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -273,7 +281,6 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=18931)
     parser.add_argument("--ready-file", type=Path, required=True)
     parser.add_argument("--stop-file", type=Path, required=True)
-    parser.add_argument("--email-inbox", type=Path, help="Local-only simulated email output for UI checks")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="interaction-rhythm-ui-fixture-") as temp_dir:
@@ -281,7 +288,7 @@ def main() -> int:
         server = StatsServer(db, port=args.port)
         try:
             seed(db)
-            configure_service(server, db, args.email_inbox)
+            configure_service(server, db)
             server.start()
             args.ready_file.write_text(str(server.port), encoding="utf-8")
             while not args.stop_file.exists():

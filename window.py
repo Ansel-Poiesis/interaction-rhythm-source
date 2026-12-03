@@ -131,30 +131,51 @@ def _restore_main_window(hwnd, force_center: bool = False):
     user32.SetForegroundWindow(hwnd)
 
 
+def _safe_window_text(hwnd) -> str:
+    """无阻塞读取窗口标题：优先使用内核直读 InternalGetWindowText，避免向未泵消息线程发 WM_GETTEXT 死锁。"""
+    buf = ctypes.create_unicode_buffer(256)
+    try:
+        internal_get = getattr(user32, "InternalGetWindowText", None)
+        if internal_get is not None:
+            internal_get.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+            internal_get.restype = ctypes.c_int
+            n = internal_get(hwnd, buf, 256)
+            return buf.value if n > 0 else ""
+    except Exception:
+        pass
+    try:
+        SMTO_ABORTIFHUNG = 0x0002
+        WM_GETTEXT = 0x000D
+        result = ctypes.wintypes.LPARAM(0)
+        ok = user32.SendMessageTimeoutW(
+            hwnd, WM_GETTEXT, 256, ctypes.addressof(buf), SMTO_ABORTIFHUNG, 50, ctypes.byref(result)
+        )
+        return buf.value if ok and result.value > 0 else ""
+    except Exception:
+        return ""
+
+
 def _find_hwnd(title):
     """通过窗口标题找到 HWND"""
     candidates = []
 
     def _cb(hwnd, _):
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length > 0:
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            if buf.value == title:
-                rect = RECT()
-                user32.GetWindowRect(hwnd, ctypes.byref(rect))
-                area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
-                exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-                score = area
-                if exstyle & WS_EX_APPWINDOW:
-                    score += 1_000_000_000
-                if exstyle & WS_EX_TOOLWINDOW:
-                    score -= 1_000_000_000
-                if user32.GetParent(hwnd):
-                    score -= 1_000_000
-                if user32.GetWindow(hwnd, GW_OWNER):
-                    score -= 1_000_000
-                candidates.append((score, hwnd))
+        text = _safe_window_text(hwnd)
+        if text == title:
+            rect = RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
+            exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            score = area
+            if exstyle & WS_EX_APPWINDOW:
+                score += 1_000_000_000
+            if exstyle & WS_EX_TOOLWINDOW:
+                score -= 1_000_000_000
+            if user32.GetParent(hwnd):
+                score -= 1_000_000
+            if user32.GetWindow(hwnd, GW_OWNER):
+                score -= 1_000_000
+            candidates.append((score, hwnd))
         return True
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     user32.EnumWindows(WNDENUMPROC(_cb), 0)
@@ -189,12 +210,28 @@ def _window_has_webview(hwnd, wait: float = 3.0) -> bool:
 
 
 class WindowAPI:
-    """暴露给 JS 调用的 Python API（最小化 + 隐藏到托盘）"""
+    """暴露给 JS 调用的 Python API（最小化 + 隐藏到托盘 / 方案 A 热隐藏超时退出 + 零闪烁显现）"""
 
-    def __init__(self, window):
+    def __init__(
+        self,
+        window,
+        close_action: str = "hide",
+        initial_theme: str = "light",
+        idle_exit_seconds: int = 0,
+        reveal_on_ready: bool = False,
+    ):
+        import threading
+
         self._window = window
+        self._close_action = "exit" if close_action == "exit" else "hide"
         self._hwnd = None
-        self._native_theme = "light"
+        self._native_theme = "dark" if str(initial_theme or "").lower() == "dark" else "light"
+        self._idle_exit_seconds = max(0.0, float(idle_exit_seconds or 0))
+        self._idle_lock = threading.Lock()
+        self._idle_timer = None
+        self._exiting = False
+        self._revealed = not bool(reveal_on_ready)
+        self._reveal_callback = None
         self._drag_enabled_at = time.monotonic() + 2.0
 
     def _get_hwnd(self):
@@ -210,10 +247,92 @@ class WindowAPI:
             self._hwnd = _find_hwnd(config.APP_NAME)
         return self._hwnd
 
+    def cancel_idle_exit(self):
+        with self._idle_lock:
+            timer = self._idle_timer
+            self._idle_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _arm_idle_exit(self):
+        if self._idle_exit_seconds <= 0 or self._exiting:
+            return
+        import threading
+
+        def _timeout_exit():
+            with self._idle_lock:
+                self._idle_timer = None
+                if self._exiting:
+                    return
+                self._exiting = True
+            self.close_window()
+
+        self.cancel_idle_exit()
+        with self._idle_lock:
+            if self._exiting:
+                return
+            timer = threading.Timer(self._idle_exit_seconds, _timeout_exit)
+            timer.daemon = True
+            self._idle_timer = timer
+            timer.start()
+
+    def reveal(self):
+        """前端首屏就绪后一次性显现窗口，消除白屏、标题栏跳动与明暗反转闪烁。"""
+        self.cancel_idle_exit()
+        self._revealed = True
+        cb = self._reveal_callback
+        if cb is not None:
+            try:
+                cb()
+                return True
+            except Exception:
+                pass
+        hwnd = self._get_hwnd()
+        if hwnd:
+            _restore_main_window(hwnd, force_center=_is_offscreen_or_tiny(hwnd))
+            return True
+        return False
+
+    def hide_for_warm_cache(self):
+        """方案 A：关窗先隐藏热保活，5 分钟内再次点开秒出，超时后自动退出归还 WebView2 内存。"""
+        hwnd = self._get_hwnd()
+        if hwnd:
+            user32.ShowWindow(hwnd, SW_HIDE)
+        else:
+            try:
+                self._window.hide()
+            except Exception:
+                pass
+        self._arm_idle_exit()
+        return True
+
     def close(self):
+        if self._close_action == "exit":
+            if self._idle_exit_seconds > 0 and not self._exiting:
+                return self.hide_for_warm_cache()
+            return self.close_window()
+        return self.hide_to_tray()
+
+    def close_window(self):
+        """关闭独立 UI 窗口进程以彻底释放 WebView2 与 .NET CLR 内存。"""
+        self._exiting = True
+        self.cancel_idle_exit()
+        try:
+            if self._window is not None:
+                self._window.destroy()
+                return True
+        except Exception:
+            pass
         return self.hide_to_tray()
 
     def hide_to_tray(self):
+        if self._close_action == "exit":
+            if self._idle_exit_seconds > 0 and not self._exiting:
+                return self.hide_for_warm_cache()
+            return self.close_window()
         hwnd = self._get_hwnd()
         if hwnd:
             user32.ShowWindow(hwnd, SW_HIDE)
@@ -255,7 +374,16 @@ class WindowAPI:
         return True
 
 
-def create_window(port: int, icon_path: str = None, title_icon_path: str = None, start_hidden: bool = False):
+def create_window(
+    port: int,
+    icon_path: str = None,
+    title_icon_path: str = None,
+    start_hidden: bool = False,
+    close_action: str = "hide",
+    initial_theme: str = "light",
+    idle_exit_seconds: int = 0,
+    reveal_on_ready: bool = False,
+):
     """创建原生桌面窗口，返回 (window, start_fn)"""
     import webview
 
@@ -264,7 +392,16 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
     webview.settings["DRAG_REGION_SELECTOR"] = ".__type_tracker_no_web_drag__"
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
 
-    api = WindowAPI(None)
+    resolved_theme = "dark" if str(initial_theme or "").lower() == "dark" else "light"
+    bg_hex = "#151515" if resolved_theme == "dark" else "#f7f7f7"
+    create_hidden = bool(start_hidden or reveal_on_ready)
+    api = WindowAPI(
+        None,
+        close_action=close_action,
+        initial_theme=resolved_theme,
+        idle_exit_seconds=idle_exit_seconds,
+        reveal_on_ready=reveal_on_ready,
+    )
     frame_query = "frameless=1" if config.BORDERLESS_WINDOW else "frameless=0"
     nativebar_query = "nativebar=1" if config.BORDERLESS_WINDOW else "nativebar=0"
     x, y = _center_position(WINDOW_WIDTH, WINDOW_HEIGHT)
@@ -279,7 +416,8 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
         resizable=False,
         frameless=config.BORDERLESS_WINDOW,
         easy_drag=False,
-        hidden=start_hidden,
+        hidden=create_hidden,
+        background_color=bg_hex,
         js_api=api,
     )
     api._window = window
@@ -424,15 +562,18 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
                 close_btn = _button("\uE8BB", Color.FromArgb(220, 38, 38), font_size=8, close=True, font_name="Segoe MDL2 Assets")
                 min_btn = _button("\uE921", font_size=8, font_name="Segoe MDL2 Assets")
                 settings_btn = _button("\uE713", font_size=8, font_name="Segoe MDL2 Assets")
-                support_btn = _button("♥", Color.FromArgb(21, 128, 61), font_size=10)
+                support_btn = _button("\uEB51", Color.FromArgb(21, 128, 61), font_size=9, font_name="Segoe MDL2 Assets")
                 ai_btn = _button("AI", bold=True, font_size=8)
 
                 tips = WinForms.ToolTip()
-                tips.SetToolTip(ai_btn, "MiMo 回放")
+                tips.SetToolTip(ai_btn, "手感回放")
                 tips.SetToolTip(settings_btn, "设置")
                 tips.SetToolTip(support_btn, "支持扣舷")
                 tips.SetToolTip(min_btn, "最小化")
-                tips.SetToolTip(close_btn, "隐藏到托盘")
+                tips.SetToolTip(
+                    close_btn,
+                    "关闭窗口（后台继续记录）" if close_action == "exit" else "隐藏到托盘",
+                )
 
                 def _run_js(script):
                     try:
@@ -448,7 +589,7 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
                     native.WindowState = WinForms.FormWindowState.Minimized
 
                 def _close(sender, args):
-                    api.hide_to_tray()
+                    api.close()
 
                 def _settings(sender, args):
                     _run_js("openSettings()")
@@ -464,25 +605,38 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
                 settings_btn.Click += _settings
                 support_btn.Click += _support
                 ai_btn.Click += _insights
-
+                
                 def _form_closing(sender, args):
-                    if should_hide_for_close_reason(args.CloseReason):
-                        args.Cancel = True
-                        api.hide_to_tray()
+                    if not api._exiting and should_hide_for_close_reason(args.CloseReason):
+                        if close_action != "exit":
+                            args.Cancel = True
+                            api.hide_to_tray()
+                        elif api._idle_exit_seconds > 0:
+                            args.Cancel = True
+                            api.hide_for_warm_cache()
+
+                def _on_visible_changed(sender, args):
+                    try:
+                        if native.Visible:
+                            api.cancel_idle_exit()
+                            _run_js("window.__kxOnWindowResume && window.__kxOnWindowResume()")
+                    except Exception:
+                        pass
 
                 native.FormClosing += _form_closing
+                native.VisibleChanged += _on_visible_changed
 
                 api._native_tip = tips
 
                 def _apply_native_theme(theme):
                     def _apply():
                         dark = theme == "dark"
-                        bar_bg = Color.FromArgb(13, 18, 22) if dark else Color.FromArgb(244, 246, 245)
-                        hover_bg = Color.FromArgb(24, 36, 43) if dark else Color.FromArgb(232, 238, 234)
-                        down_bg = Color.FromArgb(31, 41, 48) if dark else Color.FromArgb(220, 230, 224)
-                        text = Color.FromArgb(232, 236, 233) if dark else Color.FromArgb(24, 35, 29)
-                        muted = Color.FromArgb(151, 163, 156) if dark else Color.FromArgb(82, 102, 91)
-                        faint = Color.FromArgb(105, 120, 111) if dark else Color.FromArgb(132, 149, 141)
+                        # 与前端 static/style.css 的 --bg (#f7f7f7 / #151515) 严格对齐
+                        bar_bg = Color.FromArgb(21, 21, 21) if dark else Color.FromArgb(247, 247, 247)
+                        hover_bg = Color.FromArgb(38, 38, 38) if dark else Color.FromArgb(233, 235, 234)
+                        down_bg = Color.FromArgb(52, 52, 52) if dark else Color.FromArgb(220, 224, 222)
+                        text = Color.FromArgb(226, 226, 226) if dark else Color.FromArgb(28, 30, 33)
+                        muted = Color.FromArgb(163, 163, 163) if dark else Color.FromArgb(85, 89, 97)
                         green = Color.FromArgb(74, 222, 128) if dark else Color.FromArgb(21, 128, 61)
                         red = Color.FromArgb(248, 113, 113) if dark else Color.FromArgb(220, 38, 38)
                         red_hover = Color.FromArgb(69, 26, 32) if dark else Color.FromArgb(254, 226, 226)
@@ -492,12 +646,21 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
                         api._title_red_hover = red_hover
 
                         panel.BackColor = bar_bg
+                        try:
+                            native.BackColor = bar_bg
+                            if webview_control is not None:
+                                webview_control.BackColor = bar_bg
+                                if hasattr(webview_control, "DefaultBackgroundColor"):
+                                    webview_control.DefaultBackgroundColor = bar_bg
+                        except Exception:
+                            pass
                         if logo.Image:
                             logo.BackColor = Color.Transparent
                         title.ForeColor = text
                         for btn in (ai_btn, support_btn, settings_btn, min_btn, close_btn):
                             btn.BackColor = bar_bg
                         ai_btn.ForeColor = muted
+                        support_btn.ForeColor = green
                         settings_btn.ForeColor = muted
                         min_btn.ForeColor = muted
                         close_btn.ForeColor = red
@@ -536,6 +699,27 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
             return
 
     startup_position_fixed = {"done": False}
+    reveal_done = {"done": not create_hidden}
+
+    def _reveal_window_once():
+        if reveal_done["done"]:
+            return
+        _install_native_titlebar_once()
+        hwnd = api._get_hwnd()
+        if not hwnd:
+            return
+        reveal_done["done"] = True
+        if _is_offscreen_or_tiny(hwnd):
+            _restore_main_window(hwnd, force_center=True)
+        else:
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            _SetWindowPos(
+                hwnd, 0, x, y, WINDOW_WIDTH, WINDOW_HEIGHT,
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            )
+            user32.SetForegroundWindow(hwnd)
+
+    api._reveal_callback = _reveal_window_once
 
     def _fix_window_style_once():
         hwnd = api._get_hwnd()
@@ -547,7 +731,7 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
         exstyle = (exstyle | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, exstyle)
         if not startup_position_fixed["done"]:
-            if start_hidden:
+            if create_hidden:
                 _SetWindowPos(
                     hwnd, 0, x, y, WINDOW_WIDTH, WINDOW_HEIGHT,
                     SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
@@ -572,12 +756,17 @@ def create_window(port: int, icon_path: str = None, title_icon_path: str = None,
         import time
 
         def _loop():
-            for _ in range(3):
+            for _ in range(8):
                 _install_native_titlebar_once()
                 _fix_window_style_once()
                 if startup_position_fixed["done"] and getattr(api, "_native_titlebar_installed", False):
                     break
-                time.sleep(0.2)
+                time.sleep(0.1)
+            # 兜底显现：防止页面 JS 异常或超时导致窗口永远保持隐藏。
+            if reveal_on_ready and not start_hidden and not reveal_done["done"]:
+                time.sleep(1.1)
+                if not reveal_done["done"]:
+                    _reveal_window_once()
 
         threading.Thread(target=_loop, daemon=True).start()
 

@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -21,6 +23,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from interaction_rhythm.runtime_paths import resolve_data_dir
+
+
+SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
 # 默认需要备份的数据文件/目录。
@@ -96,6 +101,43 @@ def _dir_size(path: Path) -> int:
     return total
 
 
+def _is_sqlite_file(path: Path) -> bool:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def _sqlite_online_backup(src: Path, dst: Path) -> None:
+    """使用 SQLite 在线备份 API 生成独立一致快照，避免活库拷 WAL 撕裂。"""
+    src_conn = sqlite3.connect(str(src), timeout=10.0)
+    dst_conn = sqlite3.connect(str(dst))
+    try:
+        src_conn.backup(dst_conn)
+        dst_conn.commit()
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def _copy_item(src: Path, dst: Path) -> None:
     if src.is_file():
         shutil.copy2(src, dst)
@@ -121,16 +163,31 @@ class DataBackupManager:
         app_version: str = "0.0.0",
         pause_callback: Callable[[], None] | None = None,
         resume_callback: Callable[[], None] | None = None,
+        restore_pause_callback: Callable[[], None] | None = None,
+        restore_resume_callback: Callable[[], None] | None = None,
     ):
         self._data_dir = data_dir or _data_dir()
         self._version = str(app_version).strip() or "0.0.0"
         self._pause_callback = pause_callback
         self._resume_callback = resume_callback
+        self._restore_pause_callback = restore_pause_callback
+        self._restore_resume_callback = restore_resume_callback
         self._lock = threading.RLock()
 
     @property
     def backup_root(self) -> Path:
         return _backup_root(self._data_dir)
+
+    def _resolve_backup_dir(self, backup_id: str) -> Path:
+        """校验 backup_id 并防止路径穿越出 backups 根目录。"""
+        raw = str(backup_id or "").strip()
+        if not raw or "/" in raw or "\\" in raw or ".." in raw or raw in {".", ".."}:
+            raise DataBackupError(f"非法的备份标识: {backup_id}")
+        root = self.backup_root.resolve()
+        target = (root / raw).resolve()
+        if target == root or not target.is_relative_to(root):
+            raise DataBackupError(f"非法的备份标识: {backup_id}")
+        return target
 
     def list_backups(self) -> list[BackupInfo]:
         backups: list[BackupInfo] = []
@@ -178,10 +235,14 @@ class DataBackupManager:
         """创建一份数据快照。"""
         with self._lock:
             timestamp = time.time()
-            backup_id = _backup_id(timestamp, self._version, source)
+            base_id = _backup_id(timestamp, self._version, source)
+            backup_id = base_id
             backup_dir = self.backup_root / backup_id
-            if backup_dir.exists():
-                raise DataBackupError(f"备份目录已存在: {backup_id}")
+            suffix = 1
+            while backup_dir.exists():
+                backup_id = f"{base_id}-{suffix}"
+                backup_dir = self.backup_root / backup_id
+                suffix += 1
 
             if self._pause_callback:
                 try:
@@ -192,10 +253,21 @@ class DataBackupManager:
             try:
                 backup_dir.mkdir(parents=True, exist_ok=False)
                 items = _backup_items(self._data_dir)
+                saved_items: list[str] = []
+                db_online_backed_up = False
                 for item in items:
                     src = self._data_dir / item
                     dst = backup_dir / item
+                    if item == "tracker.db" and src.is_file() and _is_sqlite_file(src):
+                        _sqlite_online_backup(src, dst)
+                        db_online_backed_up = True
+                        saved_items.append(item)
+                        continue
+                    if db_online_backed_up and item in ("tracker.db-wal", "tracker.db-shm"):
+                        # 在线备份已生成自洽独立库，不复制脏 WAL/SHM 边文件。
+                        continue
                     _copy_item(src, dst)
+                    saved_items.append(item)
 
                 meta = {
                     "id": backup_id,
@@ -204,12 +276,9 @@ class DataBackupManager:
                     "version": self._version,
                     "source": source,
                     "is_auto": is_auto,
-                    "items": items,
+                    "items": saved_items,
                 }
-                (backup_dir / "backup-meta.json").write_text(
-                    json.dumps(meta, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
+                _write_json_atomic(backup_dir / "backup-meta.json", meta)
             except Exception as exc:
                 try:
                     shutil.rmtree(backup_dir, ignore_errors=True)
@@ -252,7 +321,7 @@ class DataBackupManager:
     def restore_backup(self, backup_id: str) -> BackupInfo:
         """恢复快照到 data_dir。恢复前会先对当前数据做一次当前状态快照。"""
         with self._lock:
-            target = self.backup_root / backup_id
+            target = self._resolve_backup_dir(backup_id)
             if not target.exists() or not target.is_dir():
                 raise DataBackupError(f"备份不存在: {backup_id}")
 
@@ -276,13 +345,20 @@ class DataBackupManager:
             except Exception as exc:
                 raise DataBackupError(f"恢复前快照失败，取消恢复: {exc}") from exc
 
-            if self._pause_callback:
+            restore_pause = self._restore_pause_callback or self._pause_callback
+            restore_resume = self._restore_resume_callback or self._resume_callback
+            if restore_pause:
                 try:
-                    self._pause_callback()
+                    restore_pause()
                 except Exception as exc:
                     raise DataBackupError(f"暂停采集失败: {exc}") from exc
 
             try:
+                # 清理遗留 WAL/SHM 边文件，防止恢复后的 tracker.db 误挂载旧 WAL。
+                for sidecar in ("tracker.db-wal", "tracker.db-shm"):
+                    sidecar_path = self._data_dir / sidecar
+                    if sidecar_path.exists():
+                        sidecar_path.unlink(missing_ok=True)
                 items = meta.get("items") or _backup_items(target)
                 for item in items:
                     src = target / item
@@ -300,6 +376,8 @@ class DataBackupManager:
                 # 尝试从恢复前快照回退。
                 try:
                     if pre_restore:
+                        for sidecar in ("tracker.db-wal", "tracker.db-shm"):
+                            (self._data_dir / sidecar).unlink(missing_ok=True)
                         for item in pre_restore.path.iterdir():
                             if item.name == "backup-meta.json":
                                 continue
@@ -314,9 +392,9 @@ class DataBackupManager:
                     pass
                 raise DataBackupError(f"恢复备份失败并已回退: {exc}") from exc
             finally:
-                if self._resume_callback:
+                if restore_resume:
                     try:
-                        self._resume_callback()
+                        restore_resume()
                     except Exception:
                         pass
 
@@ -336,7 +414,7 @@ class DataBackupManager:
     def delete_backup(self, backup_id: str) -> dict[str, Any]:
         """删除指定备份。"""
         with self._lock:
-            target = self.backup_root / backup_id
+            target = self._resolve_backup_dir(backup_id)
             if not target.exists() or not target.is_dir():
                 raise DataBackupError(f"备份不存在: {backup_id}")
             shutil.rmtree(target, ignore_errors=True)

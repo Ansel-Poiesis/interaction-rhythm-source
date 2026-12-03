@@ -113,6 +113,118 @@ class DatabaseRetentionTests(unittest.TestCase):
         self.db.compact()
         self.assertGreater(self.db.file_size(), 0)
 
+    def test_midnight_cutoff_and_daily_totals_never_overwrite_downward(self):
+        old_day = (self.now.date() - timedelta(days=30)).isoformat()
+        # 模拟当天早晚两段输入：先落库完整全天合计 120，随后假设部分原始明细被裁掉只剩 30。
+        self.db._conn.execute(
+            "INSERT INTO daily_totals(date,keyboard,mouse,responses,updated_at) VALUES(?,?,?,?,?)",
+            (old_day, 100, 20, 120, f"{old_day}T23:59:59"),
+        )
+        self.db._conn.execute(
+            "INSERT INTO keystrokes(ts,count) VALUES(?,?)",
+            (f"{old_day}T20:00:00", 30),
+        )
+        self.db._conn.execute(
+            "INSERT INTO mouse_events(ts,count) VALUES(?,?)",
+            (f"{old_day}T20:00:00", 5),
+        )
+        self.db._conn.commit()
+
+        self.db.build_daily_totals()
+        row = self.db._conn.execute(
+            "SELECT keyboard, mouse, responses FROM daily_totals WHERE date=?",
+            (old_day,),
+        ).fetchone()
+        self.assertEqual(row, (100, 20, 120))
+
+        # 保留截止点必须对齐 00:00:00，不能截断半天。
+        cutoff = self.db._midnight_cutoff(180)
+        self.assertTrue(cutoff.endswith("T00:00:00"))
+
+    def test_optimize_storage_rolls_up_losslessly_and_coalesces_heartbeats(self):
+        from interaction_rhythm.observations import InteractionBucket
+
+        old_base = datetime(2026, 10, 10, 14, 20, 0).astimezone()
+        # 同分钟内写入 4 个 1 秒桶，带重复长路径
+        for sec in range(4):
+            self.db.add_interaction_bucket(
+                InteractionBucket(
+                    started_at=old_base + timedelta(seconds=sec),
+                    ended_at=old_base + timedelta(seconds=sec + 1),
+                    app="Code.exe",
+                    path=r"C:\Program Files\VSCode\Code.exe",
+                    keyboard_down_count=5,
+                    mouse_button_count=2,
+                    scroll_event_count=1,
+                    health_state="running",
+                )
+            )
+        # 手工插入碎片化 30 秒段和重复稳态心跳（模拟旧版遗留库）
+        for i in range(4):
+            s = (old_base + timedelta(seconds=30 * i)).isoformat(timespec="seconds")
+            e = (old_base + timedelta(seconds=30 * (i + 1))).isoformat(timespec="seconds")
+            self.db._conn.execute(
+                "INSERT INTO observation_segments(component,state,started_at,ended_at,detail,collector_version) "
+                "VALUES('collector','running',?,?,'','0.10.1.1')",
+                (s, e),
+            )
+            self.db._conn.execute(
+                "INSERT INTO collector_states(component,state,observed_at,detail,collector_version) "
+                "VALUES('system','running',?,'heartbeat','0.10.1.1')",
+                (e,),
+            )
+        self.db._conn.commit()
+
+        summary = self.db.optimize_storage(rollup_days=2)
+        self.assertEqual(summary["buckets_removed"], 3)
+        self.assertGreaterEqual(summary["segments_merged"], 3)
+        self.assertGreaterEqual(summary["states_pruned"], 3)
+
+        # 汇总指标必须 100% 不漂移
+        metrics = self.db.day_metrics("2026-10-10")
+        self.assertEqual(metrics["events"]["keyboard_down_count"], 20)
+        self.assertEqual(metrics["events"]["mouse_button_count"], 8)
+        self.assertEqual(metrics["events"]["scroll_event_count"], 4)
+        self.assertEqual(metrics["coverage"]["healthy_seconds"], 120)
+        # app_paths 完整保留路径
+        path_row = self.db._conn.execute(
+            "SELECT path FROM app_paths WHERE app='Code.exe'"
+        ).fetchone()
+        self.assertEqual(path_row[0], r"C:\Program Files\VSCode\Code.exe")
+
+        # 二次运行完全幂等
+        summary2 = self.db.optimize_storage(rollup_days=2)
+        self.assertEqual(summary2, {
+            "paths_stripped": 0,
+            "buckets_removed": 0,
+            "legacy_rows_removed": 0,
+            "segments_merged": 0,
+            "states_pruned": 0,
+        })
+
+    def test_live_observation_segments_and_heartbeats_update_in_place(self):
+        base = datetime(2026, 11, 28, 10, 0, 0).astimezone()
+        self.db.add_observation_segment("collector", "running", base, base + timedelta(seconds=30))
+        self.db.add_observation_segment("collector", "running", base + timedelta(seconds=30), base + timedelta(seconds=60))
+        self.db.add_observation_segment("collector", "locked", base + timedelta(seconds=60), base + timedelta(seconds=90))
+        segs = self.db._conn.execute(
+            "SELECT state, started_at, ended_at FROM observation_segments ORDER BY id"
+        ).fetchall()
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0][0], "running")
+        self.assertEqual(segs[0][2], (base + timedelta(seconds=60)).isoformat(timespec="seconds"))
+        self.assertEqual(segs[1][0], "locked")
+
+        self.db.record_collector_state("system", "running", base, "heartbeat")
+        self.db.record_collector_state("system", "running", base + timedelta(seconds=30), "heartbeat")
+        self.db.record_collector_state("system", "locked", base + timedelta(seconds=60), "")
+        states = self.db._conn.execute(
+            "SELECT state, observed_at FROM collector_states WHERE component='system' ORDER BY id"
+        ).fetchall()
+        self.assertEqual(len(states), 2)
+        self.assertEqual(states[0][1], (base + timedelta(seconds=30)).isoformat(timespec="seconds"))
+        self.assertEqual(states[1][0], "locked")
+
 
 if __name__ == "__main__":
     unittest.main()

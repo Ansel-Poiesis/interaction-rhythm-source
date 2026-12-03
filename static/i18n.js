@@ -21,7 +21,7 @@ var I18N={
     noUpdateNotes:'这次更新没有额外说明。', updateFound:'发现新版本', canInstallLater:'可以稍后安装',
     currentVersion:'当前版本', newVersion:'新版本', latestVersion:'最新版本', updateReady:'新版已准备好。安装时应用会短暂关闭，完成后自动重新打开。',
     updateContent:'更新内容', downloadInstall:'下载并安装', installShort:'安装过程中应用会短暂关闭。', keepCurrent:'保留当前版本继续使用。',
-    notNow:'稍后再说', checkUpdate:'检查更新', noUpdateChannel:'当前源码构建未启用应用内更新。', checkingVersion:'正在后台确认版本，稍后会自动提醒。',
+    notNow:'稍后再说', checkUpdate:'检查更新', noUpdateChannel:'当前版本未启用应用内自动更新。', checkingVersion:'正在后台确认版本，稍后会自动提醒。',
     alreadyLatest:'现在已经是最新版本。', recheck:'重新检查', recheckDesc:'立即连接更新通道确认一次。', backSettings:'返回设置', closePanel:'关闭这个面板。',
     readingUpdate:'正在读取更新状态…', updateStatusFailed:'更新状态读取失败', connectingUpdate:'正在连接更新通道…', updateCheckFailed:'更新检查失败',
     installUpdate:'安装更新', preparingInstall:'正在准备下载和安装，应用稍后会自动关闭…', installingRestart:'正在安装更新，应用稍后会自动重启', installFailed:'更新安装失败',
@@ -41,7 +41,7 @@ var I18N={
     dayReplayLoading:'Replaying this day...', weekReplayLoading:'Replaying recent digital touch...', mimoReplayLoading:'Asking AI to replay this day...', replayFailed:'Replay failed',
     aiAnalyzingTitle:'AI is analyzing', aiAnalyzingHint:'Usually takes 10–30 seconds. Read the principles below while you wait.', aiAnalyzingReading:'Reading', aiDone:'Done', aiDoneDesc:'Close this window',
     todayTitle:'Digital Touch', readingStrength:'Reading this day’s touch…', response:'Responses',
-    keyboard:'Keyboard', mouseClicks:'Clicks', mouseScroll:'Scroll', mouseLegacy:'Mouse (legacy)', active:'Foreground Time', coverage:'Coverage', coveragePending:'Coverage pending', heatmap:'Heatmap', keyboardShort:'Keys', mouseShort:'Mouse',
+    keyboard:'Keyboard', mouseClicks:'Clicks', mouseScroll:'Scroll', mouseLegacy:'Mouse (legacy)', active:'Foreground', coverage:'Coverage', coveragePending:'Coverage pending', heatmap:'Heatmap', keyboardShort:'Keys', mouseShort:'Mouse',
     less:'less', more:'more', appRank:'App Strength', waiting:'Waiting for data…', noData:'No data yet',
     mixed:'Mixed touch', typingStrong:'Typing-heavy', browsingStrong:'Browsing-heavy', noMain:'No main app',
     inheritHint:'Use your computer for a while. Kouxian will continue from existing records.', dayEmpty:'No clear touch shape on this day yet.', mainApp:' is today’s main app · ', dayMainApp:' is this day’s main app · ',
@@ -67,7 +67,7 @@ var I18N={
     hourDetail:'This Hour', hourApps:'App Mix', noHourApps:'No clear app mix for this hour yet.', week:'Week', month:'Month', year:'Year', previousMonth:'Previous month', nextMonth:'Next month', previousYear:'Previous year', nextYear:'Next year',
     mediaSnapshot:'Media Kit', mediaSnapshotDesc:'Create a copyable snapshot for the selected date.', mediaSnapshotLoading:'Preparing media copy...', mediaSnapshotFailed:'Failed to create media copy',
     copyDraft:'Copy Draft', copied:'Copied', copyFailed:'Copy failed', privacyBoundary:'Privacy boundary',
-    language:'Language', chinese:'中文', english:'English', accent:'Accent', green:'Classic Green', rose:'Rose', indigo:'Indigo', ink:'Ink',
+    language:'Language', chinese:'中文', english:'English', accent:'Accent', green:'Green', rose:'Rose', indigo:'Indigo', ink:'Ink',
     aiSettings:'AI suggestions', support:'Support Kouxian', supportDesc:'If this tool helps you, you can support it through an external page.', supportUrl:'Support page URL', supportUrlPlaceholder:'Paste a full https:// support page address', supportOpen:'Open support page', supportNotConfigured:'No support page address configured yet. Add one in Settings first.', supportInvalid:'Enter a full web address starting with http:// or https://.', aiProvider:'Service', aiApiKey:'API Key', aiApiKeyPlaceholder:'Paste your API Key', aiKeyHint:'After filling in an API Key, aggregate data is sent to the selected service for suggestions. You can also export the last 30 days and ask any AI assistant yourself.', aiPreview:'Preview outbound fields', aiPreviewTitle:'Cloud field preview', aiPreviewUnavailable:'No API Key yet', aiPreviewFailed:'Failed to preview fields', aiPreviewFields:'Sent', aiPreviewExcluded:'Never sent', aiFastFallback:'', aiFindings:'Analysis', aiQuestions:'Recall', aiSuggestions:'Actions', aiReferences:'Research', aiExportPrompt:'Export + prompt', aiPromptTitle:'Prompt for external AI', aiPromptCopy:'Copy prompt', aiPromptCopied:'Copied', aiExportGuide:'Export the last 30 days as JSON and hand it to any AI assistant together with the prompt below for judgment and suggestions.', aiNoKeyTitle:'No API Key yet', aiNoKeyBody:'Fill in an API Key to get AI suggestions, or export the data and hand the JSON plus the prompt to an external AI assistant.', aiSetupNow:'Open settings', aiPromptJson:'Export JSON',
     agentViewObservations:'Weekly path suggestions', agentWeeklyClues:'Weekly path suggestions', agentObservationLoading:'Preparing weekly path suggestions…', agentObservationEmpty:'Not enough stable records this week for path suggestions yet.', agentSummaryRange:'Range', agentSummaryCoverage:'Record coverage', agentSummaryBaseline:'Personal reference', agentSummaryValidDays:'Reference days', agentBaselineFactsOnly:', still accumulating', agentBaselineInitial:', initially comparable', agentBaselineTypical:', ready to use', agentReferenceAccumulating:'Your personal reference has {days} valid days; relative changes appear after {threshold}.', agentReferencePending:'Your personal reference is still accumulating, so relative changes are hidden.', agentObservationCoverage:'Record', agentObservationReference:'Path', agentObservationDetail:'Path suggestion details', agentObservationBoundary:'Keep in mind', agentObservationTheory:'How to read it', agentObservationEvidence:'Basis', agentObservationPrompt:'Think back', agentDeepRead:'Let AI look one layer deeper', agentDeepReadTitle:'AI deep read', agentCorrection:'Not accurate', agentIgnore:'Ignore this clue', agentCorrectionSaved:'Saved', agentCorrectedTag:'Marked inaccurate', agentIgnoredTag:'Ignored', agentCorrectionError:'Save failed',todayFocus:'Focus on today',aiRefresh:'Refresh',aiCachedNote:'Suggestions from cache (within 12 hours). Refresh for a fresh run.',aiAgentPromptLabel:'Agent prompt',aiAgentPromptHint:'Leave empty to use the built-in default. Saved changes apply to AI suggestions immediately.',aiAgentPromptReset:'Reset to default',aiReadFull:'Read full text',aiNoFullText:'Full text for this paper is not bundled yet.',aiEvidence:'Evidence'
   }
@@ -130,7 +130,19 @@ var AGENT_EXTRA_I18N={
     feedbackCategory:'类型', feedbackBug:'问题', feedbackIdea:'想法', feedbackQuestion:'疑问', feedbackPraise:'喜欢', feedbackOther:'其他',
     feedbackSubject:'标题', feedbackSubjectPlaceholder:'一句话说明', feedbackMessage:'内容', feedbackMessagePlaceholder:'请描述遇到的情况或建议；内容不会自动上传。',
     feedbackContact:'联系方式（可选）', feedbackContactPlaceholder:'例如邮箱，只包含在导出的反馈包中', feedbackSave:'保存到本机', feedbackExport:'导出反馈包',
-    feedbackSaved:'反馈已保存到本机。', feedbackSaveFailed:'反馈保存失败', feedbackExportFailed:'导出反馈包失败', feedbackRequired:'请填写标题和内容。'
+    feedbackSaved:'反馈已保存到本机。', feedbackSaveFailed:'反馈保存失败', feedbackExportFailed:'导出反馈包失败', feedbackRequired:'请填写标题和内容。',
+    aiApiKeySavedPlaceholder:'已加密保存（输入新 Key 将覆盖）', aiApiKeyClear:'清除', aiApiKeyCleared:'已清除已保存的 API Key。',
+    confirmOk:'确定', confirmCancel:'取消', confirmAction:'请确认', inputTitle:'请输入',
+    hiddenCountNote:'已隐藏 {n} 项', trendUnobserved:'无记录', appRespUnit:'次',
+    partialLoadHint:'部分面板刷新失败，正在重试…',
+    mcpNav:'Agent', mcpShortTitle:'Agent 与周报（MCP）', mcpDesc:'复制一段提示词直接发给你的 AI Agent，它会自动配置本机只读 MCP 并按内置方法写出周报；数据始终留在本机。',
+    mcpQuickCopy:'一键复制给 Agent', mcpQuickCopied:'已复制，去粘贴给 Agent', mcpOpenConfig:'查看提示词与配置', mcpModalTitle:'发给 AI Agent 的配置与周报提示词',
+    mcpModalHint:'直接复制下方提示词发给你的 AI Agent（Claude Code / Codex / Cursor / Antigravity / Cherry Studio 等），它会先帮你配好只读 MCP，再读数写出周报。',
+    mcpTabPrompt:'一体化提示词', mcpFormatJson:'JSON 配置', mcpFormatToml:'Codex TOML', mcpCopyPromptAll:'复制提示词发给 Agent', mcpCopyConfig:'复制当前配置',
+    mcpToolsTitle:'开放只读能力', mcpPrivacyNote:'只读本地聚合统计，绝不暴露按键内容、窗口标题、坐标或文件路径。', mcpLoadFailed:'配置读取失败',
+    rhythmPresent:'在场时长', rhythmEngaged:'有效输入', rhythmSilent:'静默剔除', rhythmDensity:'键盘密度',
+    rhythmRung:'强度档位', rhythmDenseShare:'密集占比', rhythmWaves:'连续波次', rhythmSignals:'关键变化',
+    rhythmDrillVerified:'已下钻核对 {n} 项明细', rhythmKbPerMin:'键/分'
   },
   en:{
     agentThinkingLabel:'Deeper processing',
@@ -188,6 +200,18 @@ var AGENT_EXTRA_I18N={
     feedbackCategory:'Category', feedbackBug:'Bug', feedbackIdea:'Idea', feedbackQuestion:'Question', feedbackPraise:'Praise', feedbackOther:'Other',
     feedbackSubject:'Subject', feedbackSubjectPlaceholder:'One-line summary', feedbackMessage:'Message', feedbackMessagePlaceholder:'Describe what happened or what you would like. Nothing is uploaded automatically.',
     feedbackContact:'Contact (optional)', feedbackContactPlaceholder:'e.g. email, included only in the exported bundle', feedbackSave:'Save locally', feedbackExport:'Export bundle',
-    feedbackSaved:'Feedback saved locally.', feedbackSaveFailed:'Failed to save feedback', feedbackExportFailed:'Failed to export feedback', feedbackRequired:'Please fill in a subject and message.'
+    feedbackSaved:'Feedback saved locally.', feedbackSaveFailed:'Failed to save feedback', feedbackExportFailed:'Failed to export feedback', feedbackRequired:'Please fill in a subject and message.',
+    aiApiKeySavedPlaceholder:'Saved securely (enter new key to replace)', aiApiKeyClear:'Clear', aiApiKeyCleared:'Saved API key cleared.',
+    confirmOk:'Confirm', confirmCancel:'Cancel', confirmAction:'Confirm action', inputTitle:'Enter value',
+    hiddenCountNote:'{n} hidden', trendUnobserved:'No data', appRespUnit:'resp',
+    partialLoadHint:'Some panels failed to refresh, retrying…',
+    mcpNav:'Agent', mcpShortTitle:'Agent & Weekly Report (MCP)', mcpDesc:'Copy one prompt and send it to your AI Agent — it configures the local read-only MCP and writes your weekly report with our built-in method.',
+    mcpQuickCopy:'Copy prompt for Agent', mcpQuickCopied:'Copied — paste to your Agent', mcpOpenConfig:'View prompt & config', mcpModalTitle:'Setup & Weekly Report Prompt for AI Agent',
+    mcpModalHint:'Paste this single prompt to your AI Agent (Claude Code / Codex / Cursor / Antigravity / Cherry Studio). It connects the read-only MCP and writes your report automatically.',
+    mcpTabPrompt:'All-in-one prompt', mcpFormatJson:'JSON config', mcpFormatToml:'Codex TOML', mcpCopyPromptAll:'Copy prompt for Agent', mcpCopyConfig:'Copy config snippet',
+    mcpToolsTitle:'Read-only capabilities', mcpPrivacyNote:'Exposes local aggregates only — never typed text, window titles, coordinates, or file paths.', mcpLoadFailed:'Failed to load MCP config',
+    rhythmPresent:'Present', rhythmEngaged:'Engaged', rhythmSilent:'Idle trimmed', rhythmDensity:'Key density',
+    rhythmRung:'Intensity rung', rhythmDenseShare:'Dense share', rhythmWaves:'Work waves', rhythmSignals:'Key shifts',
+    rhythmDrillVerified:'Verified {n} local drill-downs', rhythmKbPerMin:'k/m'
   }
 };

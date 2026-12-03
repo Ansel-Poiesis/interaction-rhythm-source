@@ -2,16 +2,22 @@
 import json
 import os
 import sys
+import threading
+from datetime import datetime
 from pathlib import Path
 
 import winreg
 
+from interaction_rhythm import protected_store
 from interaction_rhythm.runtime_paths import resolve_data_dir
 
 
+_SETTINGS_LOCK = threading.RLock()
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "扣舷-数字节律"
 LEGACY_RUN_VALUE_NAMES = ("交互节律", "扣舷", "叩舷")
+AUTOSTART_SYNC_KEYS = frozenset({"auto_start", "background_start", "silent_start"})
+AI_API_KEY_PROTECTED_FIELD = "ai_api_key_protected"
 DEFAULT_SETTINGS = {
     "auto_start": False,
     "background_start": False,
@@ -68,6 +74,34 @@ def _settings_path() -> Path:
     return _data_dir() / "settings.json"
 
 
+def _protect_api_key(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    if os.name == "nt":
+        return protected_store.protect(cleaned)
+    return ""
+
+
+def _unprotect_api_key(protected_value: str) -> str:
+    cleaned = str(protected_value or "").strip()
+    if not cleaned or os.name != "nt":
+        return ""
+    try:
+        return str(protected_store.unprotect(cleaned) or "").strip()
+    except Exception:
+        return ""
+
+
+def _quarantine_corrupt_settings(path: Path) -> None:
+    try:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.corrupt.{stamp}")
+        os.replace(path, backup)
+    except OSError:
+        pass
+
+
 def _load_file_settings() -> dict:
     data = dict(DEFAULT_SETTINGS)
     path = _settings_path()
@@ -86,6 +120,14 @@ def _load_file_settings() -> dict:
                     value = str(raw.get(key, "")).strip()
                     if len(value) <= MAX_STRING_SETTING_LENGTH:
                         data[key] = value
+                protected_key = str(raw.get(AI_API_KEY_PROTECTED_FIELD, "")).strip()
+                if protected_key:
+                    unprotected = _unprotect_api_key(protected_key)
+                    if unprotected and len(unprotected) <= MAX_STRING_SETTING_LENGTH:
+                        data["ai_api_key"] = unprotected
+                elif data["ai_api_key"] and os.name == "nt":
+                    # 兼容旧版明文 Key：读入后下次保存自动升级为 DPAPI 加密字段。
+                    pass
                 for key in PROMPT_SETTING_KEYS:
                     value = str(raw.get(key, "")).strip()
                     if len(value) <= MAX_PROMPT_SETTING_LENGTH:
@@ -101,16 +143,49 @@ def _load_file_settings() -> dict:
                             if len(cleaned) >= MAX_LIST_ITEMS:
                                 break
                         data[key] = cleaned
-        except Exception:
+        except (ValueError, json.JSONDecodeError):
+            _quarantine_corrupt_settings(path)
+        except OSError:
             pass
     return data
 
 
 def _save_file_settings(data: dict) -> None:
-    _settings_path().write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    path = _settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = dict(data)
+    raw_key = str(serialized.get("ai_api_key") or "").strip()
+    if raw_key and os.name == "nt":
+        serialized[AI_API_KEY_PROTECTED_FIELD] = _protect_api_key(raw_key)
+        serialized["ai_api_key"] = ""
+    else:
+        serialized.pop(AI_API_KEY_PROTECTED_FIELD, None)
+        if not raw_key:
+            serialized["ai_api_key"] = ""
+    content = json.dumps(serialized, ensure_ascii=False, indent=2)
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def public_settings(data: dict) -> dict:
+    """面向 HTTP/前端的安全设置视图：绝不返回明文或密文 ai_api_key。"""
+    payload = dict(data or {})
+    configured = bool(str(payload.get("ai_api_key") or "").strip())
+    payload["ai_api_key"] = ""
+    payload["ai_api_key_configured"] = configured
+    payload.pop(AI_API_KEY_PROTECTED_FIELD, None)
+    return payload
 
 
 def _launcher_command(background: bool = False) -> str:
@@ -182,59 +257,66 @@ def _delete_run_value() -> None:
 
 
 def get_settings() -> dict:
-    data = _load_file_settings()
-    data["silent_start"] = bool(data.get("silent_start") or data.get("background_start"))
-    data["background_start"] = data["silent_start"]
-    run_command = _read_run_value()
-    if run_command:
-        data["auto_start"] = True
-        silent = "--background" in run_command or "--hidden" in run_command or "--tray" in run_command
-        data["background_start"] = silent
-        data["silent_start"] = silent
-    return data
+    with _SETTINGS_LOCK:
+        data = _load_file_settings()
+        data["silent_start"] = bool(data.get("silent_start") or data.get("background_start"))
+        data["background_start"] = data["silent_start"]
+        run_command = _read_run_value()
+        if run_command:
+            data["auto_start"] = True
+            silent = "--background" in run_command or "--hidden" in run_command or "--tray" in run_command
+            data["background_start"] = silent
+            data["silent_start"] = silent
+        return data
 
 
 def save_settings(patch: dict) -> dict:
-    data = get_settings()
-    if isinstance(patch, dict):
-        for key in BOOL_SETTING_KEYS:
-            if key in patch:
-                data[key] = bool(patch[key])
-        for key, allowed in CHOICE_SETTINGS.items():
-            value = str(patch.get(key, "")).strip()
-            if value in allowed:
-                data[key] = value
-        for key in STRING_SETTING_KEYS:
-            if key in patch:
+    with _SETTINGS_LOCK:
+        data = get_settings()
+        sync_autostart = False
+        if isinstance(patch, dict):
+            sync_autostart = bool(AUTOSTART_SYNC_KEYS.intersection(patch.keys()))
+            for key in BOOL_SETTING_KEYS:
+                if key in patch:
+                    data[key] = bool(patch[key])
+            for key, allowed in CHOICE_SETTINGS.items():
                 value = str(patch.get(key, "")).strip()
-                if len(value) <= MAX_STRING_SETTING_LENGTH:
+                if value in allowed:
                     data[key] = value
-        for key in PROMPT_SETTING_KEYS:
-            if key in patch:
-                value = str(patch.get(key, "")).strip()
-                if len(value) <= MAX_PROMPT_SETTING_LENGTH:
-                    data[key] = value
-        for key in LIST_SETTING_KEYS:
-            if key in patch:
-                raw_list = patch.get(key)
-                if not isinstance(raw_list, (list, tuple)):
-                    raw_list = [raw_list] if raw_list else []
-                cleaned = []
-                for item in raw_list:
-                    value = str(item or "").strip()[:MAX_LIST_ITEM_LENGTH]
-                    if value and value not in cleaned:
-                        cleaned.append(value)
-                    if len(cleaned) >= MAX_LIST_ITEMS:
-                        break
-                data[key] = cleaned
-        if "silent_start" in patch:
-            data["background_start"] = bool(patch["silent_start"])
-        elif "background_start" in patch:
-            data["silent_start"] = bool(patch["background_start"])
+            for key in STRING_SETTING_KEYS:
+                if key in patch:
+                    value = str(patch.get(key, "")).strip()
+                    if len(value) <= MAX_STRING_SETTING_LENGTH:
+                        data[key] = value
+            if patch.get("clear_ai_api_key"):
+                data["ai_api_key"] = ""
+            for key in PROMPT_SETTING_KEYS:
+                if key in patch:
+                    value = str(patch.get(key, "")).strip()
+                    if len(value) <= MAX_PROMPT_SETTING_LENGTH:
+                        data[key] = value
+            for key in LIST_SETTING_KEYS:
+                if key in patch:
+                    raw_list = patch.get(key)
+                    if not isinstance(raw_list, (list, tuple)):
+                        raw_list = [raw_list] if raw_list else []
+                    cleaned = []
+                    for item in raw_list:
+                        value = str(item or "").strip()[:MAX_LIST_ITEM_LENGTH]
+                        if value and value not in cleaned:
+                            cleaned.append(value)
+                        if len(cleaned) >= MAX_LIST_ITEMS:
+                            break
+                    data[key] = cleaned
+            if "silent_start" in patch:
+                data["background_start"] = bool(patch["silent_start"])
+            elif "background_start" in patch:
+                data["silent_start"] = bool(patch["background_start"])
 
-    _save_file_settings(data)
-    if data["auto_start"]:
-        _write_run_value(_launcher_command(data["silent_start"]))
-    else:
-        _delete_run_value()
-    return get_settings()
+        _save_file_settings(data)
+        if sync_autostart:
+            if data["auto_start"]:
+                _write_run_value(_launcher_command(data["silent_start"]))
+            else:
+                _delete_run_value()
+        return get_settings()

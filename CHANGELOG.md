@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.3.0 — 2026-12-03
+
+- **Native zero-dependency read-only MCP Server (`--mcp`)**:
+  - Added SQLite read-only URI mode (`mode=ro` + `PRAGMA query_only=ON`) in `db.py` so MCP clients read `tracker.db` concurrently with zero write-lock contention.
+  - Added `interaction_rhythm/mcp_server.py` implementing stdio JSON-RPC 2.0 (`2024-11-05` / `2025-03-26` / `2025-06-18`) with automatic newline/Content-Length framing and Windows `--noconsole` pipe recovery, exposing 7 read-only tools, 2 prompts, and 2 resources while honoring `hidden_apps` masking.
+  - Added `interaction_rhythm/report_prompt.py` (`DR-REPORT-PROMPT/2.2`) as the single source of truth for the one-click "Copy prompt for Agent" setup & weekly reporting workflow (embedding local executable path, JSON/TOML configs, active paragraph breaks, and `DR-REPORT/1.0 + AB-LINE/0 + AB-VOICE/8` guardrails).
+  - Upgraded Settings top section with one-click copy & 3-tab inspection modal (`All-in-One Prompt | JSON Config | Codex TOML`); retired the legacy email subscription subsystem and external `agently-cli` transport.
+- **L1/L2/L3 Rhythm Analytics & Collector Accuracy**:
+  - Added `interaction_rhythm/rhythm_analytics.py` for four-layer durations (wall foreground, true present, engaged input, trimmed idle dwell), full-day work waves (preserving up to 12 salient waves), app channel fingerprints, `A <-> B` switch loops, and 28-day multiplicative decomposition.
+  - Upgraded `mimo_client.py` with 4-tool drill-down and numerical grounding checks; fixed midnight timezone splitting and Win11 `LockApp.exe`/display-off presence detection.
+- **Low-RAM Daemon & Zero-Flicker Reveal**:
+  - Split `--background` collector (~45 MB resident working set) from on-demand `--ui-window` with 5-minute warm-hide caching and automatic WebView2 teardown; added first-paint `window.__DR_BOOTSTRAP__` theme injection and 2-day SQLite rollup retention.
+- **GitHub Homepage Redesign & Public Portable Package**:
+  - Added light/dark adaptive SVG hero & MCP flow diagrams, high-DPI synthetic-fixture 3-screen showcases, social preview cover, refreshed documentation, and clean Windows x64 portable ZIP (`interaction-rhythm-v0.3.0-windows-x64.zip`, SHA-256 `fad6a2518856e7de2d0fef0d7f7b74afad0d8a4b2046406deaf22a9ed254d19d`).
+
 ## v0.2.0 — 2026-11-27
 
 - **Date-switching & large-database query optimization**:

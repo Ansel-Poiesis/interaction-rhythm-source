@@ -18,6 +18,8 @@ WM_WTSSESSION_CHANGE = 0x02B1
 PBT_APMSUSPEND = 0x0004
 PBT_APMRESUMESUSPEND = 0x0007
 PBT_APMRESUMEAUTOMATIC = 0x0012
+PBT_POWERSETTINGCHANGE = 0x8013
+DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000
 
 WTS_SESSION_LOCK = 0x0007
 WTS_SESSION_UNLOCK = 0x0008
@@ -40,7 +42,26 @@ class WindowsSystemEvent:
         return asdict(self)
 
 
-def normalize_system_event(message: int, code: int) -> WindowsSystemEvent | None:
+def _decode_power_setting_change(lparam: int) -> WindowsSystemEvent | None:
+    if os.name != "nt" or not lparam or POWERBROADCAST_SETTING is None or GUID_CONSOLE_DISPLAY_STATE is None:
+        return None
+    try:
+        header = POWERBROADCAST_SETTING.from_address(int(lparam))
+        if bytes(header.PowerSetting) != bytes(GUID_CONSOLE_DISPLAY_STATE):
+            return None
+        if header.DataLength < 4:
+            return None
+        state = int(ctypes.c_uint32.from_address(int(lparam) + ctypes.sizeof(GUID) + 4).value)
+        if state == 0:
+            return WindowsSystemEvent("power", "display_off", 0)
+        if state == 1:
+            return WindowsSystemEvent("power", "display_on", 1)
+    except Exception:
+        return None
+    return None
+
+
+def normalize_system_event(message: int, code: int, lparam: int = 0) -> WindowsSystemEvent | None:
     if message == WM_ENDSESSION and code:
         return WindowsSystemEvent("session", "session_end", int(code))
     if message == WM_WTSSESSION_CHANGE:
@@ -61,6 +82,8 @@ def normalize_system_event(message: int, code: int) -> WindowsSystemEvent | None
             return WindowsSystemEvent("power", "resume_automatic", int(code))
         if code == PBT_APMRESUMESUSPEND:
             return WindowsSystemEvent("power", "resume_user", int(code))
+        if code == PBT_POWERSETTINGCHANGE and lparam:
+            return _decode_power_setting_change(lparam)
     return None
 
 
@@ -76,6 +99,29 @@ if os.name == "nt":
         wintypes.WPARAM,
         wintypes.LPARAM,
     )
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", wintypes.BYTE * 8),
+        ]
+
+    # GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}
+    GUID_CONSOLE_DISPLAY_STATE = GUID(
+        0x6FE69556,
+        0x704A,
+        0x47A0,
+        (wintypes.BYTE * 8)(0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47),
+    )
+
+    class POWERBROADCAST_SETTING(ctypes.Structure):
+        _fields_ = [
+            ("PowerSetting", GUID),
+            ("DataLength", wintypes.DWORD),
+            ("Data", wintypes.BYTE * 1),
+        ]
 
     class WNDCLASSW(ctypes.Structure):
         _fields_ = [
@@ -149,9 +195,20 @@ if os.name == "nt":
     wtsapi32.WTSRegisterSessionNotification.restype = wintypes.BOOL
     wtsapi32.WTSUnRegisterSessionNotification.argtypes = [wintypes.HWND]
     wtsapi32.WTSUnRegisterSessionNotification.restype = wintypes.BOOL
+    user32.RegisterPowerSettingNotification.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(GUID),
+        wintypes.DWORD,
+    ]
+    user32.RegisterPowerSettingNotification.restype = wintypes.HANDLE
+    user32.UnregisterPowerSettingNotification.argtypes = [wintypes.HANDLE]
+    user32.UnregisterPowerSettingNotification.restype = wintypes.BOOL
 else:
     WNDPROC = None
     WNDCLASSW = None
+    GUID = None
+    GUID_CONSOLE_DISPLAY_STATE = None
+    POWERBROADCAST_SETTING = None
 
 
 class Win32SystemEventSource:
@@ -178,16 +235,26 @@ class Win32SystemEventSource:
         self._hinstance = None
         self._wndproc = None
         self._wts_registered = False
+        self._power_notify_handle = None
+        self._last_display_state = None
         self._class_registered = False
         self._window_created = False
         self._event_count = 0
         self._callback_error_count = 0
         self._last_error = ""
 
-    def _dispatch(self, message: int, code: int) -> None:
-        event = normalize_system_event(message, code)
+    def _dispatch(self, message: int, code: int, lparam: int = 0) -> None:
+        event = normalize_system_event(message, code, lparam)
         if event is None:
             return
+        if event.kind in {"display_off", "display_on"}:
+            prev = self._last_display_state
+            self._last_display_state = event.code
+            # RegisterPowerSettingNotification 会立刻下发一条当前亮屏状态作为初始化回执，不视为状态变化。
+            if prev is None and event.kind == "display_on":
+                return
+            if prev is not None and prev == event.code:
+                return
         self._event_count += 1
         try:
             self._on_event(event)
@@ -204,7 +271,7 @@ class Win32SystemEventSource:
             self._dispatch(int(message), int(wparam))
             return 0
         if message in {WM_WTSSESSION_CHANGE, WM_POWERBROADCAST}:
-            self._dispatch(int(message), int(wparam))
+            self._dispatch(int(message), int(wparam), int(lparam or 0))
             return 1 if message == WM_POWERBROADCAST else 0
         if message == WM_CLOSE:
             user32.DestroyWindow(hwnd)
@@ -259,6 +326,14 @@ class Win32SystemEventSource:
             )
             if not self._wts_registered:
                 self._last_error = "WTSRegisterSessionNotification"
+            try:
+                self._power_notify_handle = user32.RegisterPowerSettingNotification(
+                    self._hwnd,
+                    ctypes.byref(GUID_CONSOLE_DISPLAY_STATE),
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            except Exception:
+                self._power_notify_handle = None
             self._ready.set()
             message = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
@@ -269,6 +344,12 @@ class Win32SystemEventSource:
         finally:
             self._ready.set()
             hwnd = self._hwnd
+            if self._power_notify_handle:
+                try:
+                    user32.UnregisterPowerSettingNotification(self._power_notify_handle)
+                except Exception:
+                    pass
+                self._power_notify_handle = None
             if hwnd and self._wts_registered:
                 wtsapi32.WTSUnRegisterSessionNotification(hwnd)
             self._wts_registered = False

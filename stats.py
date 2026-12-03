@@ -26,21 +26,74 @@ def _safe_int(value: str, default: int, lo: int = 1, hi: int = 365) -> int:
         return default
 
 
+_FAVICON_CACHE: bytes | None = None
+_FAVICON_LOCK = threading.Lock()
+
+
+def _favicon_bytes() -> bytes:
+    global _FAVICON_CACHE
+    if _FAVICON_CACHE is not None:
+        return _FAVICON_CACHE
+    with _FAVICON_LOCK:
+        if _FAVICON_CACHE is not None:
+            return _FAVICON_CACHE
+        from tray import make_icon
+        buf = io.BytesIO()
+        make_icon(32).save(buf, "PNG")
+        _FAVICON_CACHE = buf.getvalue()
+        return _FAVICON_CACHE
+
+
 class Handler(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     db = None
     service = None
     guard = None
     shutdown_callback = None
     shutdown_token = None
+    open_ui_callback = None
+
+    @property
+    def _db(self):
+        return getattr(self.server, "db", Handler.db)
+
+    @property
+    def _service(self):
+        return getattr(self.server, "service", Handler.service)
+
+    @property
+    def _guard(self):
+        return getattr(self.server, "guard", Handler.guard)
+
+    @property
+    def _shutdown_callback(self):
+        return getattr(self.server, "shutdown_callback", Handler.shutdown_callback)
+
+    @property
+    def _shutdown_token(self):
+        return getattr(self.server, "shutdown_token", Handler.shutdown_token)
+
+    @property
+    def _open_ui_callback(self):
+        return getattr(self.server, "open_ui_callback", Handler.open_ui_callback)
 
     def log_message(self, _format, *_args):
         return
+
+    def handle_one_request(self):
+        self._body_consumed = False
+        try:
+            super().handle_one_request()
+        finally:
+            close_connection = getattr(self._db, "close_thread_connection", None)
+            if close_connection:
+                close_connection()
 
     def finish(self):
         try:
             super().finish()
         finally:
-            close_connection = getattr(Handler.db, "close_thread_connection", None)
+            close_connection = getattr(self._db, "close_thread_connection", None)
             if close_connection:
                 close_connection()
 
@@ -56,25 +109,25 @@ class Handler(SimpleHTTPRequestHandler):
             self._json(self._internal_status())
             return
         if path == "/api/today":
-            self._json(Handler.service.today())
+            self._json(self._service.today())
         elif path == "/api/day":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
-            self._json(Handler.service.day(d))
+            self._json(self._service.day(d))
         elif path == "/api/metrics":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
-            self._json(Handler.service.day_metrics(d))
+            self._json(self._service.day_metrics(d))
         elif path == "/api/metric-registry":
-            self._json(Handler.service.metric_registry())
+            self._json(self._service.metric_registry())
         elif path == "/api/personal-reference":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
             try:
-                self._json(Handler.service.personal_reference(
+                self._json(self._service.personal_reference(
                     params.get("metric_id", "IR-EVT-004"), d
                 ))
             except ValueError as e:
@@ -82,11 +135,11 @@ class Handler(SimpleHTTPRequestHandler):
         elif path == "/api/heatmap":
             days = _safe_int(params.get("days", "7"), 7)
             tomorrow = params.get("tomorrow", "0") == "1"
-            self._json(Handler.service.heatmap(days, tomorrow, params.get("end", "")))
+            self._json(self._service.heatmap(days, tomorrow, params.get("end", "")))
         elif path == "/api/month-heatmap":
-            self._json(Handler.service.month_heatmap(params.get("month", "")))
+            self._json(self._service.month_heatmap(params.get("month", "")))
         elif path == "/api/year-heatmap":
-            self._json(Handler.service.year_heatmap(params.get("year", "")))
+            self._json(self._service.year_heatmap(params.get("year", "")))
         elif path == "/api/icon":
             from icons import icon_bytes
             raw_path = unquote(params.get("path", ""))
@@ -98,6 +151,7 @@ class Handler(SimpleHTTPRequestHandler):
             data = icon_bytes(raw_path)
             if not data:
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.send_header("Cache-Control", "public, max-age=900")
                 self.end_headers()
                 return
@@ -111,23 +165,23 @@ class Handler(SimpleHTTPRequestHandler):
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
-            self._json({"date": d, "hourly": Handler.service.db.hourly_chart(d)})
+            self._json({"date": d, "hourly": self._service.db.hourly_chart(d)})
         elif path == "/api/hour-detail":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
             hour = _safe_int(params.get("hour", "0"), 0, 0, 23)
-            self._json(Handler.service.hour_detail(d, hour))
+            self._json(self._service.hour_detail(d, hour))
         elif path == "/api/apps":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
-            self._json(Handler.service.applications(d))
+            self._json(self._service.applications(d))
         elif path == "/api/app-detail":
             from datetime import datetime
             d = params.get("date", datetime.now().strftime("%Y-%m-%d"))
             a = params.get("app", "")
-            self._json(Handler.service.application_detail(a, d))
+            self._json(self._service.application_detail(a, d))
         elif path == "/api/app-analysis":
             days = _safe_int(params.get("days", "7"), 7)
             from datetime import date
@@ -138,13 +192,13 @@ class Handler(SimpleHTTPRequestHandler):
                 except ValueError:
                     self._json({"error": "Invalid date"}, status=400)
                     return
-            self._json(Handler.service.application_analysis(params.get("app", ""), days, end_date))
+            self._json(self._service.application_analysis(params.get("app", ""), days, end_date))
         elif path == "/api/export":
             if not self._authorize_command():
                 return
             days = _safe_int(params.get("days", "30"), 30)
             fmt = params.get("format", "json").lower()
-            data = Handler.service.export(days)
+            data = self._service.export(days)
             if fmt == "csv":
                 self._download_csv(data)
             else:
@@ -153,19 +207,21 @@ class Handler(SimpleHTTPRequestHandler):
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
-            self._json(Handler.service.day_replay(d))
+            self._json(self._service.day_replay(d))
         elif path == "/api/ai/config":
-            self._json(Handler.service.ai_config())
+            self._json(self._service.ai_config())
+        elif path == "/api/mcp/config":
+            self._json(self._service.mcp_config())
         elif path == "/api/ai/preview":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
-            self._json(Handler.service.ai_preview(d))
+            self._json(self._service.ai_preview(d))
         elif path == "/api/media-snapshot":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
-            self._json(Handler.service.media_snapshot(d))
+            self._json(self._service.media_snapshot(d))
         elif path == "/api/mimo-replay":
             self._json(
                 {"ok": False, "error": "AI replay is a protected asynchronous POST command"},
@@ -174,22 +230,22 @@ class Handler(SimpleHTTPRequestHandler):
         elif path == "/api/replay/jobs":
             if not self._authorize_command():
                 return
-            job = Handler.service.replay_status(params.get("id", ""))
+            job = self._service.replay_status(params.get("id", ""))
             if job:
                 self._json({"ok": True, **job})
             else:
                 self._json({"ok": False, "error": "job not found"}, status=404)
         elif path == "/api/insights":
             days = _safe_int(params.get("days", "7"), 7)
-            self._json(Handler.service.insights(days))
+            self._json(self._service.insights(days))
         elif path == "/api/agent/purposes":
-            self._json(Handler.service.agent_purposes())
+            self._json(self._service.agent_purposes())
         elif path == "/api/agent/observations":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
             try:
-                self._json(Handler.service.weekly_observations(
+                self._json(self._service.weekly_observations(
                     d,
                     params.get("purpose", "understand_personal_rhythm"),
                 ))
@@ -204,36 +260,36 @@ class Handler(SimpleHTTPRequestHandler):
                 self._json({"ok": False, "error": "invalid date"}, status=400)
                 return
             try:
-                self._json(Handler.service.agent_day(d))
+                self._json(self._service.agent_day(d))
             except ValueError as e:
                 self._json({"ok": False, "error": str(e)}, status=400)
         elif path == "/api/agent/corrections":
             d = params.get("date", "")
             from datetime import datetime
             d = d or datetime.now().strftime("%Y-%m-%d")
-            self._json(Handler.service.agent_corrections(
+            self._json(self._service.agent_corrections(
                 d,
                 params.get("purpose", "understand_personal_rhythm"),
             ))
         elif path == "/api/app-labels":
-            self._json(Handler.service.app_labels())
+            self._json(self._service.app_labels())
         elif path == "/api/trend":
             weeks = params.get("weeks", "")
-            self._json(Handler.service.trend(int(weeks) if weeks.isdigit() else 12))
+            self._json(self._service.trend(int(weeks) if weeks.isdigit() else 12))
         elif path == "/api/return-intervals":
             days = params.get("days", "")
-            self._json(Handler.service.return_intervals(int(days) if days.isdigit() else 7))
+            self._json(self._service.return_intervals(int(days) if days.isdigit() else 7))
         elif path == "/api/agent/jobs":
             if not self._authorize_command():
                 return
-            job = Handler.service.agent_deep_read_status(params.get("id", ""))
+            job = self._service.agent_deep_read_status(params.get("id", ""))
             if job:
                 self._json({"ok": True, **job})
             else:
                 self._json({"ok": False, "error": "job not found"}, status=404)
         elif path == "/api/daily":
             days = _safe_int(params.get("days", "7"), 7)
-            self._json(Handler.service.daily(days))
+            self._json(self._service.daily(days))
         elif path == "/api/update/check":
             self._json(
                 {"ok": False, "error": "update check requires POST"},
@@ -254,49 +310,27 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             self._handle_feedback_export()
         elif path == "/api/settings":
+            if not self._authorize_command():
+                return
             self._handle_settings()
         else:
             self._serve_static()
 
     def do_POST(self):
         if not self._valid_host():
+            self._drain_request_body()
             self._json({"ok": False, "error": "invalid host"}, status=403)
             return
         parsed = urlparse(self.path)
         if parsed.path == "/api/internal/shutdown":
             self._handle_internal_shutdown()
             return
+        if parsed.path == "/api/internal/open-ui":
+            self._handle_internal_open_ui()
+            return
         if not self._authorize_command():
             return
-        if parsed.path == "/api/email-reports":
-            try:
-                body = self._read_json_body()
-                if not isinstance(body, dict):
-                    raise ValueError("请求格式无效")
-                manager = Handler.service.email_report_manager()
-                actions = {
-                    "status": lambda _: manager.status(),
-                    "configure": manager.configure,
-                    "request_code": manager.request_code,
-                    "verify": manager.verify,
-                    "logout": manager.logout,
-                    "subscribe": manager.subscribe,
-                    "set_preferences": manager.set_preferences,
-                    "preview": manager.preview,
-                    "send_latest": manager.send_latest,
-                    "retry": manager.retry,
-                }
-                action = actions.get(body.get("action"))
-                if action is None:
-                    raise ValueError("未知邮件操作")
-                self._json(action(body))
-            except (ValueError, TypeError, OSError):
-                # Manager messages are locally generated; never return raw SMTP or DPAPI errors.
-                import sys
-                error = sys.exc_info()[1]
-                message = str(error) if type(error) is ValueError else "邮件配置或本地存储操作失败"
-                self._json({"ok": False, "error": message}, status=400)
-        elif parsed.path == "/api/update/install":
+        if parsed.path == "/api/update/install":
             self._handle_update_install()
         elif parsed.path == "/api/update/check":
             self._handle_update_check()
@@ -312,7 +346,7 @@ class Handler(SimpleHTTPRequestHandler):
                 except (TypeError, ValueError):
                     date = datetime.now().strftime("%Y-%m-%d")
                 self._json(
-                    {"ok": True, **Handler.service.submit_replay(date)},
+                    {"ok": True, **self._service.submit_replay(date)},
                     status=202,
                 )
             except Exception as e:
@@ -336,7 +370,7 @@ class Handler(SimpleHTTPRequestHandler):
                 self._json(
                     {
                         "ok": True,
-                        **Handler.service.submit_agent_deep_read(
+                        **self._service.submit_agent_deep_read(
                             end_date,
                             purpose_id,
                             thinking_enabled,
@@ -350,41 +384,43 @@ class Handler(SimpleHTTPRequestHandler):
         elif parsed.path == "/api/agent/corrections":
             try:
                 body = self._read_json_body()
-                self._json(Handler.service.save_agent_correction(body), status=201)
+                self._json(self._service.save_agent_correction(body), status=201)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, status=400)
         elif parsed.path == "/api/app-labels":
             try:
                 body = self._read_json_body()
-                self._json(Handler.service.save_app_label(body), status=201)
+                self._json(self._service.save_app_label(body), status=201)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, status=400)
         elif parsed.path == "/api/privacy/window-titles/delete":
             try:
-                self._json(Handler.service.delete_historical_window_titles())
+                self._json(self._service.delete_historical_window_titles())
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, status=400)
         elif parsed.path == "/api/db/compact":
             try:
-                self._json(Handler.service.compact_database())
+                self._json(self._service.compact_database())
+            except RuntimeError as e:
+                self._json({"ok": False, "error": str(e)}, status=409)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, status=500)
         elif parsed.path == "/api/data/backup":
             try:
                 body = self._read_json_body()
-                self._json(Handler.service.create_data_backup(body), status=201)
+                self._json(self._service.create_data_backup(body), status=201)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, status=500)
         elif parsed.path == "/api/data/restore":
             try:
                 body = self._read_json_body()
-                self._json(Handler.service.restore_data_backup(body))
+                self._json(self._service.restore_data_backup(body))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, status=500)
         elif parsed.path == "/api/data/delete":
             try:
                 body = self._read_json_body()
-                self._json(Handler.service.delete_data_backup(body))
+                self._json(self._service.delete_data_backup(body))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, status=500)
         elif parsed.path == "/api/feedback":
@@ -399,9 +435,9 @@ class Handler(SimpleHTTPRequestHandler):
         """
         import os
         data = {}
-        if Handler.db is not None:
+        if self._db is not None:
             try:
-                data = Handler.db.collector_status_summary()
+                data = self._db.collector_status_summary()
             except Exception:
                 data = {}
         data["ok"] = True
@@ -416,10 +452,10 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             self._json({"ok": False, "error": "invalid body"}, status=400)
             return
-        if not Handler.shutdown_token or token != Handler.shutdown_token:
+        if not self._shutdown_token or token != self._shutdown_token:
             self._json({"ok": False, "error": "invalid token"}, status=403)
             return
-        callback = Handler.shutdown_callback
+        callback = self._shutdown_callback
         self._json({"ok": True})
         if callback:
             # 先完整返回响应，再延迟退出，避免请求方读不到 200 就收到连接重置。
@@ -428,7 +464,27 @@ class Handler(SimpleHTTPRequestHandler):
                 callback()
             threading.Thread(target=_delayed_exit, daemon=True).start()
 
+    def _handle_internal_open_ui(self):
+        """唤醒或按需拉起独立 UI 窗口进程（仅本机内部令牌可调用）。"""
+        try:
+            body = self._read_json_body()
+            token = body.get("token") if isinstance(body, dict) else None
+        except Exception:
+            self._json({"ok": False, "error": "invalid body"}, status=400)
+            return
+        if not self._shutdown_token or token != self._shutdown_token:
+            self._json({"ok": False, "error": "invalid token"}, status=403)
+            return
+        callback = self._open_ui_callback
+        if not callback:
+            self._json({"ok": False, "error": "ui launcher unavailable"}, status=503)
+            return
+        self._json({"ok": True})
+        threading.Thread(target=callback, daemon=True).start()
+
     def _json(self, data, status: int = 200):
+        if getattr(self, "command", "") in ("POST", "PUT", "PATCH"):
+            self._drain_request_body()
         body = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -439,56 +495,78 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def _valid_host(self) -> bool:
-        guard = Handler.guard
+        guard = self._guard
         return bool(guard and (self.headers.get("Host") or "").lower() in guard.allowed_hosts)
 
+    def _drain_request_body(self, limit: int = 1024 * 1024) -> None:
+        """HTTP/1.1 下在返回早退响应前排空未读请求体，避免 keep-alive 错位或 Windows TCP RST (10053)。"""
+        if getattr(self, "_body_consumed", False):
+            return
+        self._body_consumed = True
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
+            return
+        if length > limit:
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(length)
+        except Exception:
+            self.close_connection = True
+
     def _authorize_command(self) -> bool:
-        guard = Handler.guard
+        guard = self._guard
         if guard and guard.authorize(
             self.headers.get("Host", ""),
             self.headers.get("Origin"),
             self.headers.get("Cookie", ""),
         ):
             return True
+        self._drain_request_body()
         self._json({"ok": False, "error": "session capability required"}, status=403)
         return False
 
     def _read_json_body(self):
+        self._body_consumed = True
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
             return {}
         if length > 1024 * 1024:
+            self.close_connection = True
             raise ValueError("请求体过大")
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def _handle_update_check(self):
         try:
-            self._json(Handler.service.update_check())
+            self._json(self._service.update_check())
         except Exception as e:
-            self._json({"ok": False, "error": str(e)})
+            self._json({"ok": False, "error": str(e)}, status=500)
 
     def _handle_data_backup_list(self):
         try:
-            self._json(Handler.service.list_data_backups())
+            self._json(self._service.list_data_backups())
         except Exception as e:
             self._json({"ok": False, "error": str(e)}, status=500)
 
     def _handle_feedback_list(self):
         try:
-            self._json(Handler.service.list_feedback())
+            self._json(self._service.list_feedback())
         except Exception as e:
             self._json({"ok": False, "error": str(e)}, status=500)
 
     def _handle_feedback_save(self):
         try:
             body = self._read_json_body()
-            self._json(Handler.service.save_feedback(body), status=201)
+            self._json(self._service.save_feedback(body), status=201)
         except Exception as e:
             self._json({"ok": False, "error": str(e)}, status=400)
 
     def _handle_feedback_export(self):
         try:
-            data = Handler.service.export_feedback()
+            data = self._service.export_feedback()
             body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             exported_at = str(data.get("exported_at") or "").replace(":", "").replace("+", "")
             name = f"interaction-rhythm-feedback-{exported_at[:19] or 'export'}.json"
@@ -505,9 +583,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _handle_update_status(self):
         try:
-            self._json(Handler.service.update_status())
+            self._json(self._service.update_status())
         except Exception as e:
-            self._json({"ok": False, "error": str(e)})
+            self._json({"ok": False, "error": str(e)}, status=500)
 
     def _handle_update_install(self):
         try:
@@ -515,22 +593,26 @@ class Handler(SimpleHTTPRequestHandler):
             manifest = body.get("manifest") if isinstance(body, dict) else None
             if not isinstance(manifest, dict):
                 raise ValueError("缺少更新清单")
-            self._json(Handler.service.update_install(manifest))
+            self._json(self._service.update_install(manifest))
+        except ValueError as e:
+            self._json({"ok": False, "error": str(e)}, status=400)
         except Exception as e:
-            self._json({"ok": False, "error": str(e)})
+            self._json({"ok": False, "error": str(e)}, status=500)
 
     def _handle_settings(self):
         try:
-            self._json(Handler.service.settings())
+            self._json(self._service.settings())
         except Exception as e:
-            self._json({"ok": False, "error": str(e)})
+            self._json({"ok": False, "error": str(e)}, status=500)
 
     def _handle_settings_save(self):
         try:
             body = self._read_json_body()
-            self._json(Handler.service.save_settings(body))
+            self._json(self._service.save_settings(body))
+        except ValueError as e:
+            self._json({"ok": False, "error": str(e)}, status=400)
         except Exception as e:
-            self._json({"ok": False, "error": str(e)})
+            self._json({"ok": False, "error": str(e)}, status=500)
 
     def _download_json(self, data):
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
@@ -587,13 +669,9 @@ class Handler(SimpleHTTPRequestHandler):
         raw = urlparse(self.path).path.lstrip("/") or "index.html"
         if raw == "detail":
             raw = "detail.html"
-        # favicon: 返回托盘图标 PNG，避免浏览器 404 噪音
+        # favicon: 返回缓存的图标 PNG，避免重复加载 PIL 或浏览器 404 噪音
         if raw == "favicon.ico":
-            from tray import make_icon
-            import io
-            buf = io.BytesIO()
-            make_icon(32).save(buf, "PNG")
-            data = buf.getvalue()
+            data = _favicon_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(data)))
@@ -601,8 +679,9 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        fp = (STATIC_DIR / raw).resolve()
-        if not str(fp).startswith(str(STATIC_DIR.resolve())):
+        static_root = STATIC_DIR.resolve()
+        fp = (static_root / raw).resolve()
+        if not fp.is_relative_to(static_root):
             self.send_error(403)
             return
         if fp.is_file():
@@ -625,20 +704,59 @@ class Handler(SimpleHTTPRequestHandler):
             }
             ct = MIME_TYPES.get(fp.suffix, "application/octet-stream")
             body = fp.read_bytes()
+            if raw == "index.html":
+                body = self._inject_index_bootstrap(body)
             self.send_response(200)
             self.send_header("Content-Type", ct)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
-            if fp.suffix == ".html" and Handler.guard:
-                self.send_header("Set-Cookie", Handler.guard.cookie_header())
-
+            if fp.suffix == ".html" and self._guard:
+                self.send_header("Set-Cookie", self._guard.cookie_header())
+            
             if fp.suffix in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".ttf"):
                 self.send_header("Cache-Control", "public, max-age=86400")
-
+            
             self.end_headers()
             self.wfile.write(body)
         else:
             self.send_error(404)
+
+    def _inject_index_bootstrap(self, body: bytes) -> bytes:
+        """首屏 HTML 内联非敏感主题/今日快照，消除首帧明暗闪烁与 '—' 骨架跳变。"""
+        try:
+            import settings as app_settings
+
+            cfg = app_settings.get_settings()
+            theme = str(cfg.get("theme") or "light").strip().lower()
+            accent = str(cfg.get("accent") or "green").strip().lower()
+            lang = str(cfg.get("language") or "zh").strip().lower()
+            today_snap = self._service.today() if self._service is not None else None
+            payload = {
+                "theme": theme if theme in {"light", "dark", "system"} else "light",
+                "accent": accent if accent in {"green", "rose", "indigo", "ink"} else "green",
+                "lang": "en" if lang == "en" else "zh",
+                "today": today_snap,
+            }
+            encoded = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+            snippet = (
+                "<script>(function(){var b=" + encoded + ";"
+                "window.__DR_BOOTSTRAP__=b;"
+                "var th=localStorage.getItem('kx-theme')||b.theme||'light';"
+                "if(th==='system')th=window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';"
+                "var ac=localStorage.getItem('kx-accent')||b.accent||'green';"
+                "document.documentElement.setAttribute('data-theme',th==='dark'?'dark':'light');"
+                "document.documentElement.setAttribute('data-accent',ac);"
+                "})();</script>"
+            )
+            text = body.decode("utf-8")
+            marker = '<link rel="stylesheet" href="/style.css">'
+            if marker in text:
+                return text.replace(marker, snippet + "\n  " + marker, 1).encode("utf-8")
+            if "</head>" in text:
+                return text.replace("</head>", snippet + "\n</head>", 1).encode("utf-8")
+        except Exception:
+            pass
+        return body
 
 
 class ReusableHTTPServer(ThreadingHTTPServer):
@@ -647,15 +765,33 @@ class ReusableHTTPServer(ThreadingHTTPServer):
 
 
 class StatsServer:
-    def __init__(self, db, port: int = PORT, host: str = "127.0.0.1", shutdown_callback=None, shutdown_token: str = ""):
-        Handler.db = db
-        Handler.shutdown_callback = shutdown_callback
-        Handler.shutdown_token = shutdown_token
+    def __init__(
+        self,
+        db,
+        port: int = PORT,
+        host: str = "127.0.0.1",
+        shutdown_callback=None,
+        shutdown_token: str = "",
+        open_ui_callback=None,
+    ):
         self.service = ApplicationService(db, shutdown_callback)
-        Handler.service = self.service
         self._httpd = ReusableHTTPServer((host, port), Handler)
         self._port = int(self._httpd.server_address[1])
-        Handler.guard = SessionGuard(host, self._port)
+        self.guard = SessionGuard(host, self._port)
+        # 实例级绑定，消除多实例并发测试时的类属性串扰。
+        self._httpd.db = db
+        self._httpd.service = self.service
+        self._httpd.guard = self.guard
+        self._httpd.shutdown_callback = shutdown_callback
+        self._httpd.shutdown_token = shutdown_token
+        self._httpd.open_ui_callback = open_ui_callback
+        # 兼容极少数直接读取 Handler.* 的旧代码。
+        Handler.db = db
+        Handler.service = self.service
+        Handler.guard = self.guard
+        Handler.shutdown_callback = shutdown_callback
+        Handler.shutdown_token = shutdown_token
+        Handler.open_ui_callback = open_ui_callback
 
     @property
     def port(self) -> int:
@@ -670,8 +806,6 @@ class StatsServer:
 
     def stop(self):
         try:
-            if self.service.email_reports:
-                self.service.email_reports.stop()
             self._httpd.shutdown()
         finally:
             self._httpd.server_close()

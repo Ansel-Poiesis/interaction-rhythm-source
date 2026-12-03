@@ -18,7 +18,7 @@ class BrandContractTests(unittest.TestCase):
         )
 
     def test_public_application_version_matches_release(self):
-        self.assertEqual(config.APP_VERSION, "0.2.0")
+        self.assertEqual(config.APP_VERSION, "0.3.0")
         self.assertEqual(config.APP_VERSION_EPOCH, 2)
 
     def test_source_builds_have_no_update_feed_by_default(self):

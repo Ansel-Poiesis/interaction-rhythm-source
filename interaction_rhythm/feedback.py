@@ -66,12 +66,20 @@ class FeedbackStore:
 
     def _save(self, entries: list[dict[str, Any]]) -> None:
         self._data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(entries, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, self._path)
+        tmp = self._path.with_name(f"{self._path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        content = json.dumps(entries, ensure_ascii=False, indent=2)
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self._path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     def add(
         self,

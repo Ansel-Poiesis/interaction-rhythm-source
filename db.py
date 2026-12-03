@@ -9,7 +9,12 @@ from collections import Counter
 from pathlib import Path
 from datetime import datetime, time, timedelta
 
-from config import APP_NAME, COLLECTOR_STATES_RETENTION_DAYS
+from config import (
+    APP_NAME,
+    COLLECTOR_STATES_RETENTION_DAYS,
+    DATA_SCHEMA_VERSION,
+    DETAIL_ROLLUP_DAYS,
+)
 from interaction_rhythm.metrics import (
     METRIC_REGISTRY,
     METRIC_VERSION,
@@ -182,27 +187,75 @@ CREATE INDEX IF NOT EXISTS idx_agent_corrections_lookup ON agent_corrections(end
 
 
 class DB:
-    def __init__(self, path: Path):
-        self._path = path
+    def __init__(self, path: Path, *, read_only: bool = False):
+        self._path = Path(path)
+        self._read_only = bool(read_only)
         self._local = threading.local()
         self._connections = set()
         self._connections_lock = threading.Lock()
         self._closed = False
-        path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(path), check_same_thread=False)
-        try:
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.executescript(SCHEMA)
-            self._migrate(conn)
-            conn.commit()
-            # WAL is a persistent file setting. SQLite cannot switch modes
-            # inside the migration transaction or while readers race to open it.
-            conn.execute("PRAGMA journal_mode=WAL").fetchone()
-        except Exception:
-            conn.close()
-            raise
+        self._app_paths_cache: dict[str, str] = {}
+        if self._read_only:
+            conn = self._open_readonly_connection()
+            try:
+                self._check_schema_version_compatible(conn)
+            except Exception:
+                conn.close()
+                raise
+        else:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self._path), check_same_thread=False)
+            try:
+                self._configure_connection(conn)
+                self._check_schema_version_compatible(conn)
+                conn.executescript(SCHEMA)
+                self._migrate(conn)
+                conn.commit()
+                # WAL is a persistent file setting. SQLite cannot switch modes
+                # inside the migration transaction or while readers race to open it.
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            except Exception:
+                conn.close()
+                raise
         self._local.conn = conn
         self._connections.add(conn)
+
+    def _open_readonly_connection(self) -> sqlite3.Connection:
+        uri = f"file:{self._path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    @staticmethod
+    def _configure_connection(conn: sqlite3.Connection) -> None:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+
+    @staticmethod
+    def _check_schema_version_compatible(conn: sqlite3.Connection) -> None:
+        """在执行任何 DDL 前只读检查已有 schema_version，拒绝打开高于当前版本的数据库。"""
+        has_meta = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'"
+        ).fetchone()
+        if not has_meta:
+            return
+        row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key='schema_version'"
+        ).fetchone()
+        if not row or row[0] is None:
+            return
+        try:
+            existing_version = int(str(row[0]).strip())
+        except ValueError:
+            return
+        if existing_version > DATA_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"数据库版本 v{existing_version} 高于当前程序支持的 v{DATA_SCHEMA_VERSION}，请升级程序后再打开。"
+            )
 
     @property
     def path(self) -> Path:
@@ -412,8 +465,11 @@ class DB:
         if not hasattr(self._local, "conn"):
             if self._closed:
                 raise RuntimeError("database is closed")
-            c = sqlite3.connect(str(self._path), check_same_thread=False)
-            c.execute("PRAGMA busy_timeout=5000")
+            if self._read_only:
+                c = self._open_readonly_connection()
+            else:
+                c = sqlite3.connect(str(self._path), check_same_thread=False)
+                self._configure_connection(c)
             self._local.conn = c
             with self._connections_lock:
                 if self._closed:
@@ -433,8 +489,26 @@ class DB:
                 connection.close()
             except sqlite3.Error:
                 pass
+        self._app_paths_cache.clear()
         if hasattr(self._local, "conn"):
             del self._local.conn
+
+    def suspend_for_restore(self):
+        """热恢复前刷盘并关闭全部活动 SQLite 连接，避免 Windows 文件锁或 WAL 残片冲突。"""
+        try:
+            if not self._closed:
+                self.checkpoint()
+        except sqlite3.Error:
+            pass
+        self.close()
+
+    def resume_after_restore(self):
+        """热恢复完成后重新开放数据库连接并校验 schema 兼容性。"""
+        with self._connections_lock:
+            self._closed = False
+        conn = self._conn
+        self._check_schema_version_compatible(conn)
+        conn.execute("PRAGMA journal_mode=WAL").fetchone()
 
     def close_thread_connection(self):
         connection = getattr(self._local, "conn", None)
@@ -455,20 +529,24 @@ class DB:
     def _remember_app_path(self, app: str, path: str):
         if not app or not path:
             return
+        if self._app_paths_cache.get(app) == path:
+            return
         self._conn.execute(
             "INSERT OR REPLACE INTO app_paths(app,path,updated) VALUES(?,?,?)",
             (app, path, datetime.now().isoformat(timespec="seconds")),
         )
+        self._app_paths_cache[app] = path
 
     def _add_app_interaction(self, ts: str, app: str, path: str = "", keyboard: int = 0, mouse: int = 0):
         app = (app or "").strip()
         if not app or app == "unknown" or (keyboard <= 0 and mouse <= 0):
             return
+        self._remember_app_path(app, path or "")
+        # 路径已规范沉淀在 app_paths，高频明细行不再重复写入 60B+ 绝对路径文本。
         self._conn.execute(
             "INSERT INTO app_interactions(ts,app,path,keyboard,mouse) VALUES(?,?,?,?,?)",
-            (ts, app, path or "", max(0, int(keyboard or 0)), max(0, int(mouse or 0))),
+            (ts, app, "", max(0, int(keyboard or 0)), max(0, int(mouse or 0))),
         )
-        self._remember_app_path(app, path or "")
 
     @staticmethod
     def _iso(value, timespec: str = "seconds") -> str:
@@ -498,6 +576,8 @@ class DB:
         keyboard = max(0, int(bucket.keyboard_down_count or 0))
         buttons = max(0, int(bucket.mouse_button_count or 0))
         scroll = max(0, int(bucket.scroll_event_count or 0))
+        if app and app != "unknown" and path:
+            self._remember_app_path(app, path)
         self._conn.execute(
             "INSERT INTO interaction_buckets("
             "started_at,ended_at,process_name,executable_path,"
@@ -507,7 +587,7 @@ class DB:
                 started,
                 ended,
                 app,
-                path,
+                "",
                 keyboard,
                 buttons,
                 scroll,
@@ -583,13 +663,13 @@ class DB:
         path: str = "",
         health_state: str = "running",
     ):
-        self._conn.execute(
-            "INSERT INTO app_usage(app,title,start,end,path) VALUES(?,?,?,?,?)",
-            (app, "", start, end, path or ""),
-        )
-        self._add_foreground_interval(app, path, start, end, health_state)
         if app and path:
             self._remember_app_path(app, path)
+        self._conn.execute(
+            "INSERT INTO app_usage(app,title,start,end,path) VALUES(?,?,?,?,?)",
+            (app, "", start, end, ""),
+        )
+        self._add_foreground_interval(app, path, start, end, health_state)
         self._conn.commit()
 
     def _foreground_entity_id(self, app: str, path: str, now: str) -> int:
@@ -626,7 +706,7 @@ class DB:
             "INSERT INTO foreground_intervals("
             "entity_id,process_name,executable_path,started_at,ended_at,collector_version,health_state"
             ") VALUES(?,?,?,?,?,?,?)",
-            (entity_id, app, path, start_iso, end_iso, COLLECTOR_VERSION, health_state),
+            (entity_id, app, "", start_iso, end_iso, COLLECTOR_VERSION, health_state),
         )
 
     def add_foreground_interval(
@@ -642,6 +722,32 @@ class DB:
             self._remember_app_path(app, path)
         self._conn.commit()
 
+    @staticmethod
+    def _segments_contiguous(
+        prev_started: str,
+        prev_ended: str,
+        next_started: str,
+        next_ended: str = "",
+    ) -> bool:
+        """同日同时区且前后无缝衔接（不跨零点、不桥接真实空洞）视为可原地续写。"""
+        if prev_started[:10] != next_started[:10]:
+            return False
+        if prev_ended[:10] != prev_started[:10]:
+            return False
+        if next_ended and next_ended[:10] != next_started[:10]:
+            return False
+        if prev_started[19:] != next_started[19:]:
+            return False
+        if prev_ended == next_started:
+            return True
+        try:
+            prev_dt = datetime.fromisoformat(prev_ended)
+            next_dt = datetime.fromisoformat(next_started)
+            gap = (next_dt - prev_dt).total_seconds()
+            return -1.0 <= gap <= 0.0
+        except ValueError:
+            return False
+
     def add_observation_segment(
         self,
         component: str,
@@ -654,11 +760,33 @@ class DB:
         end_iso = self._iso(end)
         if not start_iso or not end_iso or end_iso <= start_iso:
             return
+        comp = component or "collector"
+        st = state or "unknown"
+        det = detail or ""
+        last = self._conn.execute(
+            "SELECT id, state, started_at, ended_at, detail, collector_version "
+            "FROM observation_segments WHERE component=? ORDER BY id DESC LIMIT 1",
+            (comp,),
+        ).fetchone()
+        if (
+            last
+            and last[1] == st
+            and last[4] == det
+            and last[5] == COLLECTOR_VERSION
+            and self._segments_contiguous(last[2], last[3], start_iso, end_iso)
+        ):
+            if end_iso > last[3]:
+                self._conn.execute(
+                    "UPDATE observation_segments SET ended_at=? WHERE id=?",
+                    (end_iso, last[0]),
+                )
+                self._conn.commit()
+            return
         self._conn.execute(
             "INSERT INTO observation_segments("
             "component,state,started_at,ended_at,detail,collector_version"
             ") VALUES(?,?,?,?,?,?)",
-            (component or "collector", state or "unknown", start_iso, end_iso, detail or "", COLLECTOR_VERSION),
+            (comp, st, start_iso, end_iso, det, COLLECTOR_VERSION),
         )
         self._conn.commit()
 
@@ -670,10 +798,31 @@ class DB:
         detail: str = "",
     ) -> None:
         observed = self._iso(observed_at or local_now())
+        comp = component or "collector"
+        st = state or "unknown"
+        det = detail or ""
+        last = self._conn.execute(
+            "SELECT id, state, observed_at, detail, collector_version "
+            "FROM collector_states WHERE component=? ORDER BY id DESC LIMIT 1",
+            (comp,),
+        ).fetchone()
+        if (
+            last
+            and last[1] == st
+            and last[3] == det
+            and last[4] == COLLECTOR_VERSION
+            and observed >= last[2]
+        ):
+            self._conn.execute(
+                "UPDATE collector_states SET observed_at=? WHERE id=?",
+                (observed, last[0]),
+            )
+            self._conn.commit()
+            return
         self._conn.execute(
             "INSERT INTO collector_states(component,state,observed_at,detail,collector_version) "
             "VALUES(?,?,?,?,?)",
-            (component or "collector", state or "unknown", observed, detail or "", COLLECTOR_VERSION),
+            (comp, st, observed, det, COLLECTOR_VERSION),
         )
         self._conn.commit()
 
@@ -701,12 +850,13 @@ class DB:
         except Exception:
             pass
         try:
+            # 将 MAX() 下推至每个子查询，每张表仅读对应时间索引最右叶节点（O(log N)）。
             row = self._conn.execute(
                 "SELECT MAX(t) FROM ("
-                "  SELECT started_at AS t FROM foreground_intervals "
-                "  UNION ALL SELECT ts FROM keystrokes "
-                "  UNION ALL SELECT ts FROM mouse_events "
-                "  UNION ALL SELECT started_at FROM interaction_buckets"
+                "  SELECT MAX(started_at) AS t FROM foreground_intervals "
+                "  UNION ALL SELECT MAX(ts) FROM keystrokes "
+                "  UNION ALL SELECT MAX(ts) FROM mouse_events "
+                "  UNION ALL SELECT MAX(started_at) FROM interaction_buckets"
                 ")"
             ).fetchone()
             if row and row[0]:
@@ -720,7 +870,11 @@ class DB:
         return result
 
     def remember_app_paths(self, paths: dict[str, str]):
-        rows = [(app, path) for app, path in (paths or {}).items() if app and path]
+        rows = [
+            (app, path)
+            for app, path in (paths or {}).items()
+            if app and path and self._app_paths_cache.get(app) != path
+        ]
         if not rows:
             return
         updated = datetime.now().isoformat(timespec="seconds")
@@ -729,6 +883,8 @@ class DB:
             [(app, path, updated) for app, path in rows],
         )
         self._conn.commit()
+        for app, path in rows:
+            self._app_paths_cache[app] = path
 
     def delete_historical_window_titles(self) -> int:
         cursor = self._conn.execute(
@@ -800,6 +956,8 @@ class DB:
             return True
         return (hi_ord - target_ord) <= (target_ord - lo_ord)
 
+    _LOCK_PROCESSES_SQL = "('lockapp.exe', 'logonui.exe')"
+
     def _app_usage_for_day(
         self,
         date: str,
@@ -808,26 +966,58 @@ class DB:
         include_title: bool,
         limit: int | None = None,
     ) -> list[tuple]:
-        day_end = f"{date}T23:59:59"
+        bounds = self._day_range_bounds(date)
+        if bounds is not None:
+            day_start = f"{bounds[0]}T00:00:00"
+            day_end = f"{bounds[1]}T00:00:00"
+        else:
+            day_start = f"{date}T00:00:00"
+            day_end = f"{date}T23:59:59"
+        now_local = str(now or "")[:19] or day_end
         use_end = self._prefer_end_index("app_usage", "start", "end", date)
         start_expr = "+start" if use_end else "start"
         end_expr = "end" if use_end else "+end"
         title_col = "MAX(au.title) AS title, " if include_title else ""
         limit_clause = f" LIMIT {int(limit)}" if limit is not None else ""
-        return self._conn.execute(
+        # 使用 substr(..., 1, 19) 统一到本地墙钟秒口径，彻底消除跨零点时带 +08:00 行与无时区边界相减产生的 ±8h 漂移；
+        # 同时排除 Windows 锁屏壳进程（LockApp.exe / LogonUI.exe），不修改历史原始行。
+        rows = self._conn.execute(
             "WITH matched AS ("
-            f"  SELECT app, title, path, start, end FROM app_usage WHERE {start_expr} < ? AND {end_expr} >= ? "
+            f"  SELECT app, title, path, start, end FROM app_usage "
+            f"  WHERE {start_expr} < ? AND {end_expr} > ? AND LOWER(app) NOT IN {self._LOCK_PROCESSES_SQL} "
             "  UNION ALL "
-            "  SELECT app, title, path, start, end FROM app_usage WHERE start < ? AND end IS NULL AND ? >= ?"
+            f"  SELECT app, title, path, start, end FROM app_usage "
+            f"  WHERE start < ? AND end IS NULL AND ? > ? AND LOWER(app) NOT IN {self._LOCK_PROCESSES_SQL}"
             ") "
             f"SELECT au.app, "
-            "  SUM((julianday(MIN(COALESCE(au.end, ?), ?)) "
-            "     - julianday(MAX(au.start, ?))) * 86400) AS dur_s, "
+            "  SUM(MAX(0.0, (julianday(MIN(substr(COALESCE(au.end, ?), 1, 19), ?)) "
+            "     - julianday(MAX(substr(au.start, 1, 19), ?))) * 86400)) AS dur_s, "
             f"  {title_col}"
             "  COALESCE(NULLIF(MAX(au.path), ''), MAX(ap.path), '') AS path "
             "FROM matched au LEFT JOIN app_paths ap ON ap.app=au.app "
-            f"GROUP BY au.app ORDER BY dur_s DESC, au.app ASC{limit_clause}",
-            (day_end, date, day_end, now, date, now, day_end, date),
+            f"GROUP BY au.app HAVING dur_s > 0 ORDER BY dur_s DESC, au.app ASC{limit_clause}",
+            (day_end, day_start, day_end, now_local, day_start, now_local, day_end, day_start),
+        ).fetchall()
+        if rows:
+            return rows
+        # 回退到 v2 规范表 foreground_intervals（仅当旧表 app_usage 当日无行时启用）
+        fg_use_end = self._prefer_end_index("foreground_intervals", "started_at", "ended_at", date)
+        fg_start_expr = "+started_at" if fg_use_end else "started_at"
+        fg_end_expr = "ended_at" if fg_use_end else "+ended_at"
+        pad_start = (datetime.fromisoformat(day_start[:10]) - timedelta(days=1)).strftime("%Y-%m-%d")
+        pad_end = (datetime.fromisoformat(day_end[:10]) + timedelta(days=1)).strftime("%Y-%m-%d")
+        fg_title_col = "'' AS title, " if include_title else ""
+        return self._conn.execute(
+            "SELECT fi.process_name AS app, "
+            "  SUM(MAX(0.0, (julianday(MIN(substr(fi.ended_at, 1, 19), ?)) "
+            "     - julianday(MAX(substr(fi.started_at, 1, 19), ?))) * 86400)) AS dur_s, "
+            f"  {fg_title_col}"
+            "  COALESCE(MAX(ap.path), '') AS path "
+            "FROM foreground_intervals fi LEFT JOIN app_paths ap ON ap.app=fi.process_name "
+            f"WHERE fi.health_state='running' AND LOWER(fi.process_name) NOT IN {self._LOCK_PROCESSES_SQL} "
+            f"  AND {fg_start_expr} < ? AND {fg_end_expr} > ? "
+            f"GROUP BY fi.process_name HAVING dur_s > 0 ORDER BY dur_s DESC, fi.process_name ASC{limit_clause}",
+            (day_end, day_start, pad_end, pad_start),
         ).fetchall()
 
     def day_metrics(self, date: str) -> dict:
@@ -856,10 +1046,12 @@ class DB:
             "SELECT "
             "  COALESCE(SUM(CASE "
             "    WHEN health_state='running' AND started_at < ? AND ended_at > ? "
+            f"    AND LOWER(process_name) NOT IN {self._LOCK_PROCESSES_SQL} "
             "    THEN MAX(0, (MIN(julianday(ended_at), julianday(?)) - MAX(julianday(started_at), julianday(?))) * 86400) "
             "    ELSE 0 END), 0), "
             "  COALESCE(SUM(CASE "
             "    WHEN julianday(started_at) < julianday(?) AND julianday(ended_at) > julianday(?) "
+            f"    AND LOWER(process_name) NOT IN {self._LOCK_PROCESSES_SQL} "
             "    THEN 1 ELSE 0 END), 0) "
             "FROM foreground_intervals "
             f"WHERE {fg_start_expr} < ? AND {fg_end_expr} > ?",
@@ -1022,6 +1214,7 @@ class DB:
         metric_id: str,
         date: str,
         minimum_coverage_ratio: float = 0.8,
+        _metrics_cache: dict[str, dict] | None = None,
     ) -> dict:
         extractors = {
             "IR-EVT-001": lambda metrics: metrics["events"]["keyboard_down_count"],
@@ -1035,6 +1228,15 @@ class DB:
         gate = max(0.0, min(float(minimum_coverage_ratio), 1.0))
         target = datetime.fromisoformat(date or local_now().strftime("%Y-%m-%d"))
         stratum = "weekday" if target.weekday() < 5 else "weekend"
+        cache = _metrics_cache if _metrics_cache is not None else {}
+
+        def _get_day_metrics(local_date: str) -> dict:
+            cached = cache.get(local_date)
+            if cached is None:
+                cached = self.day_metrics(local_date)
+                cache[local_date] = cached
+            return cached
+
         valid_days = []
         for offset in range(28, 0, -1):
             candidate = target - timedelta(days=offset)
@@ -1042,7 +1244,7 @@ class DB:
             if candidate_stratum != stratum:
                 continue
             local_date = candidate.strftime("%Y-%m-%d")
-            metrics = self.day_metrics(local_date)
+            metrics = _get_day_metrics(local_date)
             ratio = metrics["coverage"].get("ratio")
             if ratio is None or ratio < gate:
                 continue
@@ -1052,7 +1254,7 @@ class DB:
                 "coverage_ratio": ratio,
             })
 
-        current = self.day_metrics(target.strftime("%Y-%m-%d"))
+        current = _get_day_metrics(target.strftime("%Y-%m-%d"))
         current_ratio = current["coverage"].get("ratio")
         current_value = (
             extractors[metric_id](current)
@@ -1171,7 +1373,7 @@ class DB:
     def app_chart(self, date: str) -> list:
         now = datetime.now().isoformat(timespec="seconds")
         labels = self.app_label_map()
-        rows = self._app_usage_for_day(date, now, include_title=False, limit=10)
+        rows = self._app_usage_for_day(date, now, include_title=False, limit=None)
         bounds = self._day_range_bounds(date)
         if bounds is not None:
             interactions = self._conn.execute(
@@ -1326,13 +1528,14 @@ class DB:
                 (app, date),
             ).fetchall()
         sessions = []
+        now_dt = datetime.now()
         for s, e, t in rows:
-            start_dt = datetime.fromisoformat(s)
-            end_dt = datetime.fromisoformat(e) if e else datetime.now()
-            dur = (end_dt - start_dt).total_seconds()
+            start_dt = self._dt(s, now_dt)
+            end_dt = self._dt(e, now_dt) if e else now_dt
+            dur = max(0.0, (end_dt - start_dt).total_seconds())
             sessions.append({
                 "start": s[11:19],
-                "end": (e or datetime.now().isoformat())[11:19],
+                "end": (e or now_dt.isoformat())[11:19],
                 "duration": round(dur),
                 "title": t or "",
             })
@@ -1540,14 +1743,24 @@ class DB:
                 "responses": keyboard + mouse,
             })
 
+        use_end = self._prefer_end_index("app_usage", "start", "end", start_iso[:10])
+        start_expr = "+start" if use_end else "start"
+        end_expr = "end" if use_end else "+end"
         app_rows = self._conn.execute(
+            "WITH matched AS ("
+            f"  SELECT app, path, start, end FROM app_usage "
+            f"  WHERE {start_expr} < ? AND {end_expr} > ? AND LOWER(app) NOT IN {self._LOCK_PROCESSES_SQL} "
+            "  UNION ALL "
+            f"  SELECT app, path, start, end FROM app_usage "
+            f"  WHERE start < ? AND end IS NULL AND ? > ? AND LOWER(app) NOT IN {self._LOCK_PROCESSES_SQL}"
+            ") "
             "SELECT au.app, "
-            "  SUM((julianday(MIN(COALESCE(end, ?), ?)) - julianday(MAX(start, ?))) * 86400) AS dur_s, "
+            "  SUM(MAX(0.0, (julianday(MIN(substr(COALESCE(au.end, ?), 1, 19), ?)) "
+            "     - julianday(MAX(substr(au.start, 1, 19), ?))) * 86400)) AS dur_s, "
             "  COALESCE(NULLIF(MAX(au.path), ''), MAX(ap.path), '') AS path "
-            "FROM app_usage au LEFT JOIN app_paths ap ON ap.app=au.app "
-            "WHERE start < ? AND COALESCE(end, ?) > ? "
-            "GROUP BY au.app ORDER BY dur_s DESC",
-            (now_iso, end_iso, start_iso, end_iso, now_iso, start_iso),
+            "FROM matched au LEFT JOIN app_paths ap ON ap.app=au.app "
+            "GROUP BY au.app HAVING dur_s > 0 ORDER BY dur_s DESC",
+            (end_iso, start_iso, end_iso, now_iso, start_iso, now_iso[:19], end_iso[:19], start_iso[:19]),
         ).fetchall()
         applications = [
             {"app": app, "seconds": round(max(seconds or 0, 0)), "path": path or ""}
@@ -1555,11 +1768,17 @@ class DB:
         ]
 
         session_rows = self._conn.execute(
-            "SELECT app, title, path, start, COALESCE(end, ?) "
-            "FROM app_usage "
-            "WHERE start < ? AND COALESCE(end, ?) > ? "
-            "ORDER BY start DESC",
-            (now_iso, end_iso, now_iso, start_iso),
+            "WITH matched AS ("
+            f"  SELECT app, title, path, start, end FROM app_usage "
+            f"  WHERE {start_expr} < ? AND {end_expr} > ? AND LOWER(app) NOT IN {self._LOCK_PROCESSES_SQL} "
+            "  UNION ALL "
+            f"  SELECT app, title, path, start, end FROM app_usage "
+            f"  WHERE start < ? AND end IS NULL AND ? > ? AND LOWER(app) NOT IN {self._LOCK_PROCESSES_SQL}"
+            ") "
+            "SELECT au.app, au.title, COALESCE(NULLIF(au.path, ''), ap.path, ''), au.start, COALESCE(au.end, ?) "
+            "FROM matched au LEFT JOIN app_paths ap ON ap.app=au.app "
+            "ORDER BY au.start DESC",
+            (end_iso, start_iso, end_iso, now_iso, start_iso, now_iso),
         ).fetchall()
         sessions = []
         for app, title, path, raw_start, raw_end in session_rows:
@@ -1579,10 +1798,10 @@ class DB:
             })
 
         interaction_rows = self._conn.execute(
-            "SELECT app, path, ts, keyboard, mouse "
-            "FROM app_interactions "
-            "WHERE ts>=? AND ts<=? "
-            "ORDER BY ts DESC",
+            "SELECT ai.app, COALESCE(NULLIF(ai.path, ''), ap.path, ''), ai.ts, ai.keyboard, ai.mouse "
+            "FROM app_interactions ai LEFT JOIN app_paths ap ON ap.app=ai.app "
+            "WHERE ai.ts>=? AND ai.ts<=? "
+            "ORDER BY ai.ts DESC",
             (start_iso, end_iso),
         ).fetchall()
         interactions = [
@@ -2586,24 +2805,37 @@ class DB:
             if h is not None and int(c or 0) > 0
         ]
 
+        fg_use_end = self._prefer_end_index("foreground_intervals", "started_at", "ended_at", start_dt.strftime("%Y-%m-%d"))
+        fg_start_expr = "+started_at" if fg_use_end else "started_at"
+        fg_end_expr = "ended_at" if fg_use_end else "+ended_at"
         foreground_row = self._conn.execute(
             "SELECT COALESCE(SUM(MAX(0, "
             "(MIN(julianday(ended_at), julianday(?)) "
             "- MAX(julianday(started_at), julianday(?))) * 86400"
             ")), 0) FROM foreground_intervals "
-            "WHERE health_state='running' AND started_at<? AND ended_at>?",
+            f"WHERE health_state='running' AND LOWER(process_name) NOT IN {self._LOCK_PROCESSES_SQL} "
+            f"AND {fg_start_expr}<? AND {fg_end_expr}>?",
             (end_iso, start_iso, end_iso, start_iso),
         ).fetchone()
         foreground_seconds = float(foreground_row[0] or 0)
 
+        au_use_end = self._prefer_end_index("app_usage", "start", "end", start_dt.strftime("%Y-%m-%d"))
+        au_start_expr = "+start" if au_use_end else "start"
+        au_end_expr = "end" if au_use_end else "+end"
         app_rows = self._conn.execute(
-            "SELECT au.app, COALESCE(SUM(MAX(0, "
-            "(MIN(julianday(COALESCE(au.end, ?)), julianday(?)) "
-            "- MAX(julianday(au.start), julianday(?))) * 86400"
-            ")), 0) AS secs FROM app_usage au "
-            "WHERE au.start<? AND COALESCE(au.end, ?)>? "
-            "GROUP BY au.app ORDER BY secs DESC LIMIT 5",
-            (end_iso, end_iso, start_iso, end_iso, end_iso, start_iso),
+            "WITH matched AS ("
+            f"  SELECT app, start, end FROM app_usage "
+            f"  WHERE {au_start_expr}<? AND {au_end_expr}>? AND LOWER(app) NOT IN {self._LOCK_PROCESSES_SQL} "
+            "  UNION ALL "
+            f"  SELECT app, start, end FROM app_usage "
+            f"  WHERE start<? AND end IS NULL AND ?>? AND LOWER(app) NOT IN {self._LOCK_PROCESSES_SQL}"
+            ") "
+            "SELECT au.app, COALESCE(SUM(MAX(0.0, "
+            "(julianday(MIN(substr(COALESCE(au.end, ?), 1, 19), ?)) "
+            "- julianday(MAX(substr(au.start, 1, 19), ?))) * 86400"
+            ")), 0) AS secs FROM matched au "
+            "GROUP BY au.app HAVING secs > 0 ORDER BY secs DESC LIMIT 5",
+            (end_iso, start_iso, end_iso, end_iso, start_iso, end_iso[:19], end_iso[:19], start_iso[:19]),
         ).fetchall()
         top_apps = [
             {"name": app, "seconds": int(round(secs))}
@@ -2642,7 +2874,8 @@ class DB:
         end_iso = (end_dt + timedelta(days=1)).isoformat(timespec="seconds")
         rows = self._conn.execute(
             "SELECT started_at, ended_at FROM foreground_intervals "
-            "WHERE health_state='running' AND started_at >= ? AND ended_at <= ?",
+            f"WHERE health_state='running' AND LOWER(process_name) NOT IN {self._LOCK_PROCESSES_SQL} "
+            "AND started_at >= ? AND ended_at <= ?",
             (start_iso, end_iso),
         ).fetchall()
         durs = []
@@ -2677,14 +2910,22 @@ class DB:
         much history / how many events" without promising per-day detail beyond
         the retention windows.
         """
-        first_last = self._conn.execute(
-            "SELECT MIN(d), MAX(d) FROM ("
-            "  SELECT MIN(substr(started_at,1,10)) AS d FROM interaction_buckets "
+        first_row = self._conn.execute(
+            "SELECT MIN(d) FROM ("
+            "  SELECT substr(MIN(started_at),1,10) AS d FROM interaction_buckets "
             "  UNION ALL SELECT MIN(date) AS d FROM daily_totals "
-            "  UNION ALL SELECT MIN(substr(started_at,1,10)) AS d FROM foreground_intervals"
-            ")"
+            "  UNION ALL SELECT substr(MIN(started_at),1,10) AS d FROM foreground_intervals"
+            ") WHERE d IS NOT NULL AND d<>''"
         ).fetchone()
-        first_date, last_date = (first_last or (None, None))
+        last_row = self._conn.execute(
+            "SELECT MAX(d) FROM ("
+            "  SELECT substr(MAX(started_at),1,10) AS d FROM interaction_buckets "
+            "  UNION ALL SELECT MAX(date) AS d FROM daily_totals "
+            "  UNION ALL SELECT substr(MAX(started_at),1,10) AS d FROM foreground_intervals"
+            ") WHERE d IS NOT NULL AND d<>''"
+        ).fetchone()
+        first_date = first_row[0] if first_row else None
+        last_date = last_row[0] if last_row else None
         history_days = 0
         if first_date and last_date:
             try:
@@ -2693,18 +2934,24 @@ class DB:
                 history_days = (last_day - first_day).days + 1
             except (TypeError, ValueError):
                 history_days = 0
-        total_row = self._conn.execute(
-            "SELECT COALESCE(SUM(v), 0) FROM ("
-            "  SELECT COALESCE(keyboard_down_count,0) + COALESCE(mouse_button_count,0)"
-            "       + COALESCE(scroll_event_count,0) AS v FROM interaction_buckets "
-            "  UNION ALL "
-            "  SELECT COALESCE(keyboard,0) + COALESCE(mouse,0) AS v FROM daily_totals d "
-            "  WHERE NOT EXISTS ("
-            "    SELECT 1 FROM interaction_buckets b WHERE substr(b.started_at,1,10) = d.date"
-            "  )"
+        # 范围谓词走 idx_bucket_started，避免 substr(b.started_at,1,10)=d.date 触发 159 次全表扫描。
+        bucket_sum_row = self._conn.execute(
+            "SELECT COALESCE(SUM(COALESCE(keyboard_down_count,0) "
+            "+ COALESCE(mouse_button_count,0) + COALESCE(scroll_event_count,0)), 0) "
+            "FROM interaction_buckets"
+        ).fetchone()
+        archived_sum_row = self._conn.execute(
+            "SELECT COALESCE(SUM(COALESCE(d.keyboard,0) + COALESCE(d.mouse,0)), 0) "
+            "FROM daily_totals d "
+            "WHERE NOT EXISTS ("
+            "  SELECT 1 FROM interaction_buckets b "
+            "  WHERE b.started_at >= d.date AND b.started_at < date(d.date, '+1 day')"
             ")"
         ).fetchone()
-        total_input = int(total_row[0] or 0) if total_row else 0
+        total_input = (
+            int((bucket_sum_row[0] if bucket_sum_row else 0) or 0)
+            + int((archived_sum_row[0] if archived_sum_row else 0) or 0)
+        )
         try:
             db_size = self._path.stat().st_size
         except OSError:
@@ -2778,23 +3025,56 @@ class DB:
             day: coverage_result(expected * 86400, healthy * 86400, 0)["ratio"] or 0
             for day, healthy, expected in coverage_days
         }
-        weeks_out = []
+        local_tz = local_now().tzinfo
+        week_bounds = []
         for offset in range(history_weeks):
             week_start = first_monday + timedelta(days=7 * offset)
             week_end = week_start + timedelta(days=7)
-            ws = datetime.combine(week_start, time.min).isoformat(timespec="seconds")
             elapsed_days = min(7, (today - week_start).days + 1)
-            we = datetime.combine(week_start + timedelta(days=elapsed_days), time.min).isoformat(timespec="seconds")
-            fg_row = self._conn.execute(
-                "SELECT COALESCE(SUM(MAX(0, "
-                "(MIN(julianday(ended_at), julianday(?)) "
-                "- MAX(julianday(started_at), julianday(?))) * 86400"
-                ")), 0) FROM foreground_intervals "
-            "WHERE health_state='running' "
-            "AND julianday(started_at)<julianday(?) "
-            "AND julianday(ended_at)>julianday(?)",
-            (we, ws, we, ws),
-            ).fetchone()
+            ws_dt = datetime.combine(week_start, time.min, tzinfo=local_tz)
+            we_dt = datetime.combine(week_start + timedelta(days=elapsed_days), time.min, tzinfo=local_tz)
+            week_bounds.append((week_start, week_end, elapsed_days, ws_dt.timestamp(), we_dt.timestamp()))
+
+        # 单次范围索引查询替代循环内 12 次 julianday() 全扫描。
+        pad_start = (first_monday - timedelta(days=2)).isoformat()
+        pad_end = (today + timedelta(days=3)).isoformat()
+        fg_use_end = self._prefer_end_index("foreground_intervals", "started_at", "ended_at", first_monday.isoformat())
+        fg_start_expr = "+started_at" if fg_use_end else "started_at"
+        fg_end_expr = "ended_at" if fg_use_end else "+ended_at"
+        fg_rows = self._conn.execute(
+            "SELECT started_at, ended_at FROM foreground_intervals "
+            f"WHERE health_state='running' AND LOWER(process_name) NOT IN {self._LOCK_PROCESSES_SQL} "
+            f"AND {fg_start_expr} < ? AND {fg_end_expr} > ?",
+            (pad_end, pad_start),
+        ).fetchall()
+        fg_by_week = [0.0] * history_weeks
+        window_lo = week_bounds[0][3]
+        window_hi = week_bounds[-1][4]
+        for raw_start, raw_end in fg_rows:
+            try:
+                s_dt = datetime.fromisoformat(raw_start)
+                e_dt = datetime.fromisoformat(raw_end)
+            except (TypeError, ValueError):
+                continue
+            if s_dt.tzinfo is None:
+                s_dt = s_dt.replace(tzinfo=local_tz)
+            if e_dt.tzinfo is None:
+                e_dt = e_dt.replace(tzinfo=local_tz)
+            lo_ts = max(s_dt.timestamp(), window_lo)
+            hi_ts = min(e_dt.timestamp(), window_hi)
+            if hi_ts <= lo_ts:
+                continue
+            for idx, (_ws_d, _we_d, _el, ws_ts, we_ts) in enumerate(week_bounds):
+                if hi_ts <= ws_ts:
+                    break
+                if lo_ts >= we_ts:
+                    continue
+                overlap = min(hi_ts, we_ts) - max(lo_ts, ws_ts)
+                if overlap > 0:
+                    fg_by_week[idx] += overlap
+
+        weeks_out = []
+        for offset, (week_start, week_end, elapsed_days, _ws_ts, _we_ts) in enumerate(week_bounds):
             keys = mouse = scroll = active_days = observed_days = qualified_days = 0
             for i in range(elapsed_days):
                 d = (week_start + timedelta(days=i)).strftime("%Y-%m-%d")
@@ -2817,7 +3097,7 @@ class DB:
                 "week_end": (week_end - timedelta(days=1)).strftime("%Y-%m-%d"),
                 "through_date": (week_start + timedelta(days=elapsed_days - 1)).isoformat(),
                 "input_events": input_events,
-                "foreground_seconds": int(round(float(fg_row[0] or 0))),
+                "foreground_seconds": int(round(fg_by_week[offset])),
                 "active_days": active_days,
                 "is_current": week_start == monday,
                 "elapsed_days": elapsed_days,
@@ -2836,12 +3116,15 @@ class DB:
             q1, _, q3 = statistics.quantiles(peers, n=4, method="inclusive")
             week_reference = {"p25": q1, "p75": q3, "week_start": weeks_out[-2]["week_start"]}
         baseline = {}
+        shared_metrics_cache: dict[str, dict] = {}
         for metric_id, key in (
             ("IR-EVT-004", "input"),
             ("IR-FG-001", "foreground_seconds"),
         ):
             try:
-                ref = self.personal_reference(metric_id, today.isoformat())
+                ref = self.personal_reference(
+                    metric_id, today.isoformat(), _metrics_cache=shared_metrics_cache
+                )
             except ValueError:
                 ref = {}
             baseline[key] = {
@@ -2874,7 +3157,8 @@ class DB:
 
         rows = self._conn.execute(
             "SELECT process_name, started_at, ended_at FROM foreground_intervals "
-            "WHERE health_state='running' AND started_at>=? AND started_at<? "
+            f"WHERE health_state='running' AND LOWER(process_name) NOT IN {self._LOCK_PROCESSES_SQL} "
+            "AND started_at>=? AND started_at<? "
             "ORDER BY process_name, started_at",
             (start_iso, end_iso),
         ).fetchall()
@@ -2949,8 +3233,8 @@ class DB:
     def build_daily_totals(self) -> int:
         """Materialize day-level keyboard/mouse totals from raw detail rows.
 
-        Idempotent UPSERT; called before raw detail retention expires so the
-        month/year views and daily lists stay complete after detail cleanup.
+        Idempotent UPSERT that never overwrites an archived day downward if
+        raw detail rows were partially compacted or expired.
         """
         rows = self._conn.execute(
             "SELECT d, COALESCE(SUM(keyboard),0), COALESCE(SUM(mouse),0) "
@@ -2970,12 +3254,254 @@ class DB:
                 "INSERT INTO daily_totals(date,keyboard,mouse,responses,updated_at) "
                 "VALUES(?,?,?,?,?) "
                 "ON CONFLICT(date) DO UPDATE SET "
-                "keyboard=excluded.keyboard, mouse=excluded.mouse, "
-                "responses=excluded.keyboard+excluded.mouse, updated_at=excluded.updated_at",
+                "keyboard=MAX(daily_totals.keyboard, excluded.keyboard), "
+                "mouse=MAX(daily_totals.mouse, excluded.mouse), "
+                "responses=MAX(daily_totals.keyboard, excluded.keyboard)"
+                "+MAX(daily_totals.mouse, excluded.mouse), "
+                "updated_at=excluded.updated_at "
+                "WHERE excluded.keyboard > daily_totals.keyboard "
+                "   OR excluded.mouse > daily_totals.mouse",
                 (date, keyboard, mouse, keyboard + mouse, now),
             )
         self._conn.commit()
         return len(rows)
+
+    @staticmethod
+    def _midnight_cutoff(days: int) -> str:
+        """按本地自然日 00:00:00 对齐保留截止点，防止半天截断破坏 daily_totals。"""
+        day = datetime.now().date() - timedelta(days=max(0, int(days)))
+        return f"{day.isoformat()}T00:00:00"
+
+    def optimize_storage(self, rollup_days: int | None = None) -> dict:
+        """无损压缩历史冗余存储：去重路径文本、滚卷超期秒桶、合并相邻状态段与重复心跳。
+
+        严格保留所有 19 项已登记指标（含 IR-DER-001 活跃分钟、小时热力图、应用强度、覆盖率）。
+        """
+        keep_days = DETAIL_ROLLUP_DAYS if rollup_days is None else max(1, int(rollup_days))
+        rollup_cutoff = self._midnight_cutoff(keep_days)
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        summary = {
+            "paths_stripped": 0,
+            "buckets_removed": 0,
+            "legacy_rows_removed": 0,
+            "segments_merged": 0,
+            "states_pruned": 0,
+        }
+        conn = self._conn
+        try:
+            # 1. 先把明细表残留路径回填至 app_paths，再清空明细表重复路径字符串。
+            for table, app_col, path_col in (
+                ("interaction_buckets", "process_name", "executable_path"),
+                ("app_interactions", "app", "path"),
+                ("app_usage", "app", "path"),
+                ("foreground_intervals", "process_name", "executable_path"),
+            ):
+                conn.execute(
+                    f"INSERT OR IGNORE INTO app_paths(app,path,updated) "
+                    f"SELECT {app_col}, MAX({path_col}), ? FROM {table} "
+                    f"WHERE {app_col}<>'' AND {path_col}<>'' GROUP BY {app_col}",
+                    (now_iso,),
+                )
+                cur = conn.execute(
+                    f"UPDATE {table} SET {path_col}='' WHERE {path_col}<>''"
+                )
+                summary["paths_stripped"] += max(0, int(cur.rowcount or 0))
+
+            # 2. 先合并 observation_segments 中同日无缝衔接的相邻同状态切片（不桥接任何真实空洞）。
+            seg_rows = conn.execute(
+                "SELECT component, state, started_at, ended_at, detail, collector_version "
+                "FROM observation_segments ORDER BY component, started_at, id"
+            ).fetchall()
+            if len(seg_rows) > 1:
+                merged_segs = []
+                for comp, st, s_at, e_at, det, ver in seg_rows:
+                    if (
+                        merged_segs
+                        and merged_segs[-1][0] == comp
+                        and merged_segs[-1][1] == st
+                        and merged_segs[-1][4] == det
+                        and merged_segs[-1][5] == ver
+                        and self._segments_contiguous(merged_segs[-1][2], merged_segs[-1][3], s_at, e_at)
+                    ):
+                        if e_at > merged_segs[-1][3]:
+                            merged_segs[-1][3] = e_at
+                    else:
+                        merged_segs.append([comp, st, s_at, e_at, det, ver])
+                if len(merged_segs) < len(seg_rows):
+                    conn.execute("DELETE FROM observation_segments")
+                    conn.executemany(
+                        "INSERT INTO observation_segments("
+                        "component,state,started_at,ended_at,detail,collector_version"
+                        ") VALUES(?,?,?,?,?,?)",
+                        [tuple(r) for r in merged_segs],
+                    )
+                    summary["segments_merged"] = len(seg_rows) - len(merged_segs)
+
+            # 3. interaction_buckets 超过 rollup_days 的秒级桶无损滚卷为 1 分钟桶。
+            #    跳过含健康状态分钟内边界（ss != '00'）的极少数分钟，保证周/月报未验证计数 100% 零漂移。
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS _dr_boundary_mins (min_key TEXT PRIMARY KEY)")
+            conn.execute("DELETE FROM _dr_boundary_mins")
+            conn.execute(
+                "INSERT OR IGNORE INTO _dr_boundary_mins(min_key) "
+                "SELECT substr(started_at,1,16) FROM observation_segments "
+                "WHERE state='running' AND substr(started_at,18,2)<>'00' "
+                "UNION "
+                "SELECT substr(ended_at,1,16) FROM observation_segments "
+                "WHERE state='running' AND substr(ended_at,18,2)<>'00'"
+            )
+            bucket_filter = (
+                "started_at < ? AND substr(started_at,1,16) NOT IN (SELECT min_key FROM _dr_boundary_mins)"
+            )
+            has_bucket_rollup = conn.execute(
+                f"SELECT 1 FROM interaction_buckets WHERE {bucket_filter} "
+                "GROUP BY substr(started_at,1,16), process_name, health_state, collector_version "
+                "HAVING COUNT(*) > 1 LIMIT 1",
+                (rollup_cutoff,),
+            ).fetchone()
+            if has_bucket_rollup:
+                before_cnt = conn.execute(
+                    f"SELECT COUNT(*) FROM interaction_buckets WHERE {bucket_filter}",
+                    (rollup_cutoff,),
+                ).fetchone()[0]
+                merged_buckets = conn.execute(
+                    "SELECT MIN(started_at), MAX(ended_at), process_name, '', "
+                    "  SUM(keyboard_down_count), SUM(mouse_button_count), SUM(scroll_event_count), "
+                    "  collector_version, health_state "
+                    f"FROM interaction_buckets WHERE {bucket_filter} "
+                    "GROUP BY substr(started_at,1,16), process_name, health_state, collector_version",
+                    (rollup_cutoff,),
+                ).fetchall()
+                conn.execute(
+                    f"DELETE FROM interaction_buckets WHERE {bucket_filter}",
+                    (rollup_cutoff,),
+                )
+                conn.executemany(
+                    "INSERT INTO interaction_buckets("
+                    "started_at,ended_at,process_name,executable_path,"
+                    "keyboard_down_count,mouse_button_count,scroll_event_count,"
+                    "collector_version,health_state) VALUES(?,?,?,?,?,?,?,?,?)",
+                    merged_buckets,
+                )
+                summary["buckets_removed"] += max(0, before_cnt - len(merged_buckets))
+            conn.execute("DROP TABLE IF EXISTS _dr_boundary_mins")
+
+            # 4. keystrokes / mouse_events 超过 rollup_days 的明细滚卷为 1 小时桶（所有查询最细为小时）。
+            for table in ("keystrokes", "mouse_events"):
+                has_legacy_rollup = conn.execute(
+                    f"SELECT 1 FROM {table} WHERE ts < ? "
+                    "GROUP BY substr(ts,1,13) HAVING COUNT(*) > 1 LIMIT 1",
+                    (rollup_cutoff,),
+                ).fetchone()
+                if has_legacy_rollup:
+                    before_cnt = conn.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE ts < ?",
+                        (rollup_cutoff,),
+                    ).fetchone()[0]
+                    merged_rows = conn.execute(
+                        f"SELECT MIN(ts), SUM(count) FROM {table} "
+                        "WHERE ts < ? GROUP BY substr(ts,1,13)",
+                        (rollup_cutoff,),
+                    ).fetchall()
+                    conn.execute(f"DELETE FROM {table} WHERE ts < ?", (rollup_cutoff,))
+                    conn.executemany(
+                        f"INSERT INTO {table}(ts, count) VALUES(?, ?)",
+                        merged_rows,
+                    )
+                    summary["legacy_rows_removed"] += max(0, before_cnt - len(merged_rows))
+
+            # 5. app_interactions：v2 已有分钟级 interaction_buckets 的日期按小时滚卷；
+            #    pre-v2 历史日期按分钟滚卷以保持 _active_minutes() 100% 精确。
+            first_bucket_row = conn.execute(
+                "SELECT MIN(substr(started_at,1,10)) FROM interaction_buckets"
+            ).fetchone()
+            first_bucket_date = first_bucket_row[0] if first_bucket_row and first_bucket_row[0] else None
+            # 5a. v2 区间按小时滚卷
+            if first_bucket_date and first_bucket_date < rollup_cutoff:
+                v2_lo = f"{first_bucket_date}T00:00:00"
+                has_ai_v2 = conn.execute(
+                    "SELECT 1 FROM app_interactions WHERE ts >= ? AND ts < ? "
+                    "GROUP BY substr(ts,1,13), app HAVING COUNT(*) > 1 LIMIT 1",
+                    (v2_lo, rollup_cutoff),
+                ).fetchone()
+                if has_ai_v2:
+                    before_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM app_interactions WHERE ts >= ? AND ts < ?",
+                        (v2_lo, rollup_cutoff),
+                    ).fetchone()[0]
+                    merged_ai = conn.execute(
+                        "SELECT MIN(ts), app, '', SUM(keyboard), SUM(mouse) "
+                        "FROM app_interactions WHERE ts >= ? AND ts < ? "
+                        "GROUP BY substr(ts,1,13), app",
+                        (v2_lo, rollup_cutoff),
+                    ).fetchall()
+                    conn.execute(
+                        "DELETE FROM app_interactions WHERE ts >= ? AND ts < ?",
+                        (v2_lo, rollup_cutoff),
+                    )
+                    conn.executemany(
+                        "INSERT INTO app_interactions(ts,app,path,keyboard,mouse) VALUES(?,?,?,?,?)",
+                        merged_ai,
+                    )
+                    summary["legacy_rows_removed"] += max(0, before_cnt - len(merged_ai))
+            # 5b. pre-v2 区间按分钟滚卷
+            pre_hi = min(f"{first_bucket_date}T00:00:00", rollup_cutoff) if first_bucket_date else rollup_cutoff
+            has_ai_pre = conn.execute(
+                "SELECT 1 FROM app_interactions WHERE ts < ? "
+                "GROUP BY substr(ts,1,16), app HAVING COUNT(*) > 1 LIMIT 1",
+                (pre_hi,),
+            ).fetchone()
+            if has_ai_pre:
+                before_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM app_interactions WHERE ts < ?",
+                    (pre_hi,),
+                ).fetchone()[0]
+                merged_pre = conn.execute(
+                    "SELECT MIN(ts), app, '', SUM(keyboard), SUM(mouse) "
+                    "FROM app_interactions WHERE ts < ? "
+                    "GROUP BY substr(ts,1,16), app",
+                    (pre_hi,),
+                ).fetchall()
+                conn.execute("DELETE FROM app_interactions WHERE ts < ?", (pre_hi,))
+                conn.executemany(
+                    "INSERT INTO app_interactions(ts,app,path,keyboard,mouse) VALUES(?,?,?,?,?)",
+                    merged_pre,
+                )
+                summary["legacy_rows_removed"] += max(0, before_cnt - len(merged_pre))
+
+            # 6. 折叠 collector_states 中连续重复的稳态心跳（保留每次状态跃迁与最新心跳时间）。
+            state_rows = conn.execute(
+                "SELECT component, state, observed_at, detail, collector_version "
+                "FROM collector_states ORDER BY component, id"
+            ).fetchall()
+            if len(state_rows) > 1:
+                pruned_states = []
+                for comp, st, obs, det, ver in state_rows:
+                    if (
+                        pruned_states
+                        and pruned_states[-1][0] == comp
+                        and pruned_states[-1][1] == st
+                        and pruned_states[-1][3] == det
+                        and pruned_states[-1][4] == ver
+                    ):
+                        if obs >= pruned_states[-1][2]:
+                            pruned_states[-1][2] = obs
+                    else:
+                        pruned_states.append([comp, st, obs, det, ver])
+                if len(pruned_states) < len(state_rows):
+                    conn.execute("DELETE FROM collector_states")
+                    conn.executemany(
+                        "INSERT INTO collector_states("
+                        "component,state,observed_at,detail,collector_version"
+                        ") VALUES(?,?,?,?,?)",
+                        [tuple(r) for r in pruned_states],
+                    )
+                    summary["states_pruned"] = len(state_rows) - len(pruned_states)
+
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return summary
 
     def cleanup(self, days: int, hourly_days: int | None = None) -> int:
         """Retain raw detail for hourly_days and aggregates for days.
@@ -2985,13 +3511,9 @@ class DB:
         """
         detail_days = max(1, min(int(hourly_days or days), int(days)))
         self.build_daily_totals()
-        detail_cutoff = (
-            datetime.now() - timedelta(days=detail_days)
-        ).isoformat(timespec="seconds")
-        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
-        state_cutoff = (
-            datetime.now() - timedelta(days=COLLECTOR_STATES_RETENTION_DAYS)
-        ).isoformat(timespec="seconds")
+        detail_cutoff = self._midnight_cutoff(detail_days)
+        cutoff = self._midnight_cutoff(days)
+        state_cutoff = self._midnight_cutoff(COLLECTOR_STATES_RETENTION_DAYS)
         deleted = 0
         for table, column, threshold in (
             ("keystrokes", "ts", detail_cutoff),
@@ -3008,6 +3530,8 @@ class DB:
             )
             deleted += max(0, int(cursor.rowcount or 0))
         self._conn.commit()
+        opt = self.optimize_storage(rollup_days=min(DETAIL_ROLLUP_DAYS, detail_days))
+        deleted += opt["buckets_removed"] + opt["legacy_rows_removed"] + opt["segments_merged"] + opt["states_pruned"]
         return deleted
 
     def file_size(self) -> int:
@@ -3016,10 +3540,13 @@ class DB:
         except OSError:
             return 0
 
-    def compact(self) -> None:
-        """VACUUM the database to reclaim pages freed by cleanup.
-
-        Blocks writes briefly; callers run it on a background thread.
-        """
+    def compact(self) -> dict:
+        """Optimize redundant historical rows, VACUUM, truncate WAL, and trim SQLite cache."""
+        import gc
+        summary = self.optimize_storage()
         self._conn.execute("VACUUM")
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self._conn.execute("PRAGMA shrink_memory")
         self._conn.commit()
+        gc.collect()
+        return summary
